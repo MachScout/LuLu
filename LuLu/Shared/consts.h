@@ -377,6 +377,12 @@ typedef NS_ENUM(NSInteger, SelfDefenseStatus)
 #define KEY_DURATION @"duration"
 #define KEY_DURATION_EXPIRATION @"expiration"
 
+//per-app learning mode session info
+#define KEY_LEARN_KEY @"key"
+#define KEY_LEARN_PATH @"path"
+#define KEY_LEARN_EXPIRATION @"expiration"
+#define KEY_LEARN_RULES @"rules"
+
 #define KEY_ENDPOINT_ADDR @"endpointAddr"
 #define KEY_ENDPOINT_PORT @"endpointPort"
 
