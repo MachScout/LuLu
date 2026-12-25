@@ -13,6 +13,8 @@
 
 #import "GrayList.h"
 
+@class Process;
+
 @interface FilterDataProvider : NEFilterDataProvider
 
 /* PROPERTIES */
@@ -34,6 +36,9 @@
 //get best hostname from flow
 // prioritizes domain names over IP addresses
 -(NSString*)getBestHostnameFromFlow:(NEFilterSocketFlow*)flow;
+
+//create (and save) a passive rule for a flow's specific endpoint
+-(BOOL)addEndpointRule:(Process*)process flow:(NEFilterSocketFlow*)flow action:(NSNumber*)action;
 
 //resume flows + drop their key(s)
 // pass a (process) key to resume just that one; pass nil to resume all keys

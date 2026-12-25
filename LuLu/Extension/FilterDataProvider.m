@@ -706,63 +706,9 @@ bail:
             //dbg msg
             os_log_debug(logHandle, "passive mode: create rules is set, so creating rule for new connection");
             
-            //extract remote endpoint information
-            NWHostEndpoint* remoteEndpoint = (NWHostEndpoint*)((NEFilterSocketFlow*)flow).remoteEndpoint;
-            
-            //init info for rule creation with specific endpoint information
-            info = [@{KEY_PATH:process.path, KEY_TYPE:@RULE_TYPE_PASSIVE} mutableCopy];
-            
-            //get best hostname (prioritizes domain names over IP addresses)
-            NSString* bestHostname = [self getBestHostnameFromFlow:(NEFilterSocketFlow*)flow];
-            
-            //add endpoint address (hostname) if available
-            if(0!= bestHostname.length) {
-                info[KEY_ENDPOINT_ADDR] = bestHostname;
-            } else {
-                info[KEY_ENDPOINT_ADDR] = VALUE_ANY;
-            }
-            
-            //add endpoint port if available
-            if(0 != remoteEndpoint.port.length) {
-                info[KEY_ENDPOINT_PORT] = remoteEndpoint.port;
-            } else {
-                info[KEY_ENDPOINT_PORT] = VALUE_ANY;
-            }
-            
-            //add protocol if available
-            if(((NEFilterSocketFlow*)flow).socketProtocol > 0)
+            //create rule w/ user's (passive mode) action
+            if(YES != [self addEndpointRule:process flow:(NEFilterSocketFlow*)flow action:(PREF_PASSIVE_MODE_ALLOW == [preferences.preferences[PREF_PASSIVE_MODE_ACTION] integerValue]) ? @RULE_STATE_ALLOW : @RULE_STATE_BLOCK])
             {
-                info[KEY_PROTOCOL] = [NSNumber numberWithInt:((NEFilterSocketFlow*)flow).socketProtocol];
-            }
-
-            //add process cs info?
-            if(nil != process.csInfo) info[KEY_CS_INFO] = process.csInfo;
-            
-            //add action: allow
-            if(PREF_PASSIVE_MODE_ALLOW == [preferences.preferences[PREF_PASSIVE_MODE_ACTION] integerValue])
-            {
-                //dbg msg
-                os_log_debug(logHandle, "passive mode: creating rule with 'allow'");
-                
-                //allow
-                info[KEY_ACTION] = @RULE_STATE_ALLOW;
-            }
-            //add action: block
-            else
-            {
-                //dbg msg
-                os_log_debug(logHandle, "passive mode: creating rule with 'block'");
-                
-                //block
-                info[KEY_ACTION] = @RULE_STATE_BLOCK;
-            }
-            
-            //create and add rule
-            if(YES != [rules add:[[Rule alloc] init:info] save:YES])
-            {
-                //err msg
-                os_log_error(logHandle, "ERROR: failed to add (passive) rule for %{public}@", info[KEY_PATH]);
-                 
                 //bail
                 goto bail;
             }
@@ -1556,6 +1502,48 @@ bail:
 bail:
     
     return process;
+}
+
+//create (and save) a passive rule for a flow's specific endpoint (host, port, protocol)
+// used by passive mode (w/ 'create rules' set)
+-(BOOL)addEndpointRule:(Process*)process flow:(NEFilterSocketFlow*)flow action:(NSNumber*)action
+{
+    //extract remote endpoint information
+    NWHostEndpoint* remoteEndpoint = (NWHostEndpoint*)flow.remoteEndpoint;
+    
+    //init info for rule creation with specific endpoint information
+    NSMutableDictionary* info = [@{KEY_PATH:process.path, KEY_TYPE:@RULE_TYPE_PASSIVE, KEY_ACTION:action} mutableCopy];
+    
+    //get best hostname (prioritizes domain names over IP addresses)
+    NSString* bestHostname = [self getBestHostnameFromFlow:flow];
+    
+    //add endpoint address (hostname) if available
+    info[KEY_ENDPOINT_ADDR] = (0 != bestHostname.length) ? bestHostname : VALUE_ANY;
+    
+    //add endpoint port if available
+    info[KEY_ENDPOINT_PORT] = (0 != remoteEndpoint.port.length) ? remoteEndpoint.port : VALUE_ANY;
+    
+    //add protocol if available
+    if(flow.socketProtocol > 0)
+    {
+        info[KEY_PROTOCOL] = [NSNumber numberWithInt:flow.socketProtocol];
+    }
+
+    //add process cs info?
+    if(nil != process.csInfo) info[KEY_CS_INFO] = process.csInfo;
+    
+    //dbg msg
+    os_log_debug(logHandle, "creating (passive) rule with action %{public}@ for %{public}@ -> %{public}@:%{public}@", action, process.path, info[KEY_ENDPOINT_ADDR], info[KEY_ENDPOINT_PORT]);
+    
+    //create and add rule
+    if(YES != [rules add:[[Rule alloc] init:info] save:YES])
+    {
+        //err msg
+        os_log_error(logHandle, "ERROR: failed to add (passive) rule for %{public}@", info[KEY_PATH]);
+        return NO;
+    }
+    
+    return YES;
 }
 
 //get best hostname from flow
