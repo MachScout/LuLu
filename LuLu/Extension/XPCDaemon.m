@@ -16,6 +16,7 @@
 #import "utilities.h"
 #import "Preferences.h"
 #import "SelfDefense.h"
+#import "FilterDataProvider.h"
 
 //global rules obj
 extern Rules* rules;
@@ -31,6 +32,9 @@ extern Preferences* preferences;
 
 //self-defense
 extern SelfDefense* selfDefense;
+
+//filter provider
+extern FilterDataProvider* provider;
 
 //global log handle
 extern os_log_t logHandle;
@@ -337,7 +341,7 @@ bail:
 }
 
 //add profile
--(void)addProfile:(NSString*)name preferences:(NSDictionary*)preferences reply:(void (^)(BOOL))reply
+-(void)addProfile:(NSString*)name preferences:(NSDictionary*)newPreferences reply:(void (^)(BOOL))reply
 {
     //flag
     BOOL wasAdded = NO;
@@ -345,22 +349,23 @@ bail:
     //dbg msg
     os_log_debug(logHandle, "XPC request: '%s' with %{public}@", __PRETTY_FUNCTION__, name);
     
-    //create and add profile
-    if(YES != [profiles add:name preferences:preferences])
+    @synchronized(provider)
     {
-        //err msg
-        os_log_error(logHandle, "ERROR: failed to add new profile '%{public}@'", name);
-         
-        //bail
-        goto bail;
+        wasAdded = [profiles add:name preferences:newPreferences];
+
+        if(!wasAdded)
+        {
+            //err msg
+            os_log_error(logHandle, "ERROR: failed to add new profile '%{public}@'", name);
+
+            //bail
+            goto bail;
+        }
+
+        //dbg msg
+        os_log_debug(logHandle, "added new profile '%{public}@'", name);
     }
-    
-    //happy
-    wasAdded = YES;
-    
-    //dbg msg
-    os_log_debug(logHandle, "added new profile '%{public}@'", name);
-    
+
 bail:
     
     reply(wasAdded);
@@ -383,51 +388,51 @@ bail:
     //dbg msg
     os_log_debug(logHandle, "XPC request: '%s' with name: %{public}@", __PRETTY_FUNCTION__, name);
 
-    //new profile?
-    if(nil != name)
+    @synchronized(provider)
     {
-        //init path for new profile directory
-        // note: resolves (client-supplied) name, ensuring it's within the profiles directory
-        newProfilePath = [profiles resolve:name];
-        if(nil == newProfilePath)
+        //new profile?
+        if(nil != name)
         {
-            //err msg
-            os_log_error(logHandle, "ERROR: failed to resolve profile name '%{public}@'", name);
-            goto bail;
+            //init path for new profile directory
+            // note: resolves (client-supplied) name, ensuring it's within the profiles directory
+            newProfilePath = [profiles resolve:name];
+            if(nil == newProfilePath)
+            {
+                //err msg
+                os_log_error(logHandle, "ERROR: failed to resolve profile name '%{public}@'", name);
+                goto bail;
+            }
+
+            //ensure profile (directory) exists
+            // otherwise would switch to an empty profile (default rules/prefs)
+            if( (YES != [NSFileManager.defaultManager fileExistsAtPath:newProfilePath isDirectory:&isDirectory]) ||
+                (YES != isDirectory) )
+            {
+                //err msg
+                os_log_error(logHandle, "ERROR: profile '%{public}@' doesn't exist", newProfilePath);
+                goto bail;
+            }
         }
 
-        //ensure profile (directory) exists
-        // otherwise would switch to an empty profile (default rules/prefs)
-        if( (YES != [NSFileManager.defaultManager fileExistsAtPath:newProfilePath isDirectory:&isDirectory]) ||
-            (YES != isDirectory) )
-        {
-            //err msg
-            os_log_error(logHandle, "ERROR: profile '%{public}@' doesn't exist", newProfilePath);
-            goto bail;
-        }
+        //set
+        [profiles set:newProfilePath];
+
+        //reload rules
+        [rules load];
+
+        //reload prefs
+        [preferences load];
+
+        //happy
+        wasSet = YES;
+
+        //dbg msg
+        os_log_debug(logHandle, "set profile to %{public}@", newProfilePath ? newProfilePath : @"Default");
     }
-
-    //set
-    [profiles set:newProfilePath];
-
-    //reload rules
-    [rules load];
-
-    //tell user rules changed
-    // ...in case rule's window need refreshing
-    [alerts.xpcUserClient rulesChanged];
-
-    //reload prefs
-    [preferences load];
-
-    //happy
-    wasSet = YES;
-
-    //dbg msg
-    os_log_debug(logHandle, "set profile to %{public}@", newProfilePath ? newProfilePath : @"Default");
 
 bail:
 
+    if(wasSet) [alerts.xpcUserClient rulesChanged];
     reply(wasSet);
 
     return;
@@ -450,20 +455,23 @@ bail:
         goto bail;
     }
 
-    //delete profile
-    if(YES != [profiles delete:name])
+    @synchronized(provider)
     {
-        //err msg
-        os_log_error(logHandle, "ERROR: failed to delete profile");
-        goto bail;
+        //delete profile
+        if(YES != [profiles delete:name])
+        {
+            //err msg
+            os_log_error(logHandle, "ERROR: failed to delete profile");
+            goto bail;
+        }
+
+        //happy
+        wasDeleted = YES;
+
+        //dbg msg
+        os_log_debug(logHandle, "deleted profile %{public}@", name);
     }
-    
-    //happy
-    wasDeleted = YES;
-    
-    //dbg msg
-    os_log_debug(logHandle, "deleted profile %{public}@", name);
-    
+
 bail:
     
     reply(wasDeleted);
