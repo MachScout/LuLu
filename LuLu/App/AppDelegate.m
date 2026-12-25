@@ -135,6 +135,7 @@ bail:
 @synthesize startupWindowController;
 @synthesize statusBarItemController;
 @synthesize welcomeWindowController;
+@synthesize learningWindowController;
 
 //main app interface
 -(void)applicationDidFinishLaunching:(NSNotification *)aNotification
@@ -611,6 +612,29 @@ bail:
     //make active
     [self makeActive:self.rulesWindowController];
     
+    return;
+}
+
+//(per-app) learning mode menu item handler
+// alloc and show window listing programs
+-(IBAction)showLearning:(id)sender
+{
+    //dbg msg
+    os_log_debug(logHandle, "method '%s' invoked", __PRETTY_FUNCTION__);
+
+    //alloc learning window controller
+    if(nil == self.learningWindowController)
+    {
+        //alloc
+        learningWindowController = [[LearningWindowController alloc] init];
+    }
+
+    //configure (UI)
+    [self.learningWindowController configure];
+
+    //make active
+    [self makeActive:self.learningWindowController];
+
     return;
 }
 

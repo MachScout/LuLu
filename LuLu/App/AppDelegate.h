@@ -19,6 +19,7 @@
 #import "UpdateWindowController.h"
 #import "StartupWindowController.h"
 #import "WelcomeWindowController.h"
+#import "LearningWindowController.h"
 
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 
@@ -58,6 +59,9 @@
 //rules window controller
 @property(nonatomic, retain)RulesWindowController* rulesWindowController;
 
+//(per-app) learning mode window controller
+@property(nonatomic, retain)LearningWindowController* learningWindowController;
+
 //update window controller
 @property(nonatomic, retain)UpdateWindowController* updateWindowController;
 
@@ -80,6 +84,10 @@
 //'rules' menu item handler
 // alloc and show rules window
 -(IBAction)showRules:(id)sender;
+
+//(per-app) learning mode menu item handler
+// alloc and show window listing programs
+-(IBAction)showLearning:(id)sender;
 
 //'preferences' menu item handler
 // alloc and show preferences window
