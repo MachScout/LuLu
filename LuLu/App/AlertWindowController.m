@@ -27,6 +27,14 @@ extern XPCDaemonClient* xpcDaemonClient;
 //alert (windows)
 extern NSMutableDictionary* alerts;
 
+//flipped view, so the learning section lays out top-down
+@interface LearnSectionView : NSView
+@end
+
+@implementation LearnSectionView
+-(BOOL)isFlipped { return YES; }
+@end
+
 @implementation AlertWindowController
 
 @synthesize alert;
@@ -457,6 +465,22 @@ extern NSMutableDictionary* alerts;
         self.ruleDurationAlways.state = NSControlStateValueOn;
     }
     
+    //(per-app) learning mode allowed (and not superseded by passive mode)?
+    // add its inline controls
+    if( (YES != [self.alert[KEY_PROCESS_DELETED] boolValue]) &&
+        (YES == [preferences[PREF_LEARNING_MODE] boolValue]) &&
+        (YES != [preferences[PREF_PASSIVE_MODE] boolValue]) )
+    {
+        [self addLearningControls];
+        
+        //show learning section?
+        // if user expanded it on the last alert
+        if(YES == [preferences[PREF_ALERT_SHOW_LEARNING] boolValue])
+        {
+            [self toggleLearningView:nil];
+        }
+    }
+    
     [self configureNativeAppearance];
 
 bail:
@@ -792,6 +816,10 @@ bail:
     //show options state
     NSInteger showOptionsState = 0;
     
+    //learning section state (shown?)
+    // nil when there's no learning section
+    NSNumber* showLearningState = nil;
+    
     //rule scope
     NSInteger ruleScope = ACTION_SCOPE_UNSELECTED;
     
@@ -806,6 +834,13 @@ bail:
     
     //grab state
     showOptionsState = self.showOptions.state;
+    
+    //grab learning section state
+    // only when it's there, so (temporarily) disabling learning mode doesn't reset it
+    if(nil != self.learnView)
+    {
+        showLearningState = @(YES != self.learnContent.hidden);
+    }
     
     //grab action scope
     // items are tagged w/ ACTION_SCOPE_* constants
@@ -845,7 +880,9 @@ bail:
 
     //rule duration custom (expiration)
     // parse + validate the entered expiration
-    if(RuleDurationCustom == ruleDurationTag) {
+    // note: not when learning, as no (user) rule is created
+    if( (RuleDurationCustom == ruleDurationTag) &&
+        (0 == self.learnSeconds) ) {
 
         NSInteger hours  = self.ruleDurationHours.integerValue;
         NSInteger minutes = self.ruleDurationMinutes.integerValue;
@@ -881,6 +918,10 @@ bail:
     //set endpoint addr
     alertResponse[KEY_ENDPOINT_ADDR] = self.endpoint;
     
+    //(per-app) learning mode duration
+    // note: only set (non-zero) via 'Start learning', which (also) allows
+    alertResponse[KEY_LEARN_DURATION] = @(self.learnSeconds);
+    
     //close popups
     [self closePopups];
     
@@ -901,9 +942,18 @@ bail:
     
     //save preferences
     // includes options shown/last action scope, etc.
-    [xpcDaemonClient updatePreferences:@{PREF_ALERT_SHOW_OPTIONS: @(showOptionsState),
-                                         PREF_ALERT_LAST_RULE_SCOPE: @(ruleScope),
-                                         PREF_ALERT_LAST_RULE_DURATION: @(ruleDurationTag)}];
+    NSMutableDictionary* alertPreferences = [@{PREF_ALERT_SHOW_OPTIONS: @(showOptionsState),
+                                               PREF_ALERT_LAST_RULE_SCOPE: @(ruleScope),
+                                               PREF_ALERT_LAST_RULE_DURATION: @(ruleDurationTag)} mutableCopy];
+    
+    //learning section shown?
+    // note: grabbed above, as (once removed from the alerts dictionary) self might be gone
+    if(nil != showLearningState)
+    {
+        alertPreferences[PREF_ALERT_SHOW_LEARNING] = showLearningState;
+    }
+    
+    [xpcDaemonClient updatePreferences:alertPreferences];
     
     //set app's background/foreground state
     [((AppDelegate*)[[NSApplication sharedApplication] delegate]) setActivationPolicy];
@@ -1051,8 +1101,8 @@ bail:
         windowFrame.size.height += NSHeight(self.options.frame); //NSHeight(self.options.frame);
         windowFrame.origin.y -= NSHeight(self.options.frame);
         
-        [self.window setContentMinSize:NSMakeSize(self.window.frame.size.width, DEFAULT_WINDOW_HEIGHT + NSHeight(self.options.frame))];
-        [self.window setContentMaxSize:NSMakeSize(self.window.frame.size.width, DEFAULT_WINDOW_HEIGHT + NSHeight(self.options.frame))];
+        [self.window setContentMinSize:NSMakeSize(self.window.frame.size.width, (DEFAULT_WINDOW_HEIGHT + [self learningViewHeight]) + NSHeight(self.options.frame))];
+        [self.window setContentMaxSize:NSMakeSize(self.window.frame.size.width, (DEFAULT_WINDOW_HEIGHT + [self learningViewHeight]) + NSHeight(self.options.frame))];
         
         [self.options setHidden:NO];
         
@@ -1073,12 +1123,191 @@ bail:
         windowFrame.size.height -= NSHeight(self.options.frame);
         windowFrame.origin.y += NSHeight(self.options.frame);
         
-        [self.window setContentMinSize:NSMakeSize(self.window.frame.size.width, DEFAULT_WINDOW_HEIGHT)];
-        [self.window setContentMaxSize:NSMakeSize(self.window.frame.size.width, DEFAULT_WINDOW_HEIGHT)];
+        [self.window setContentMinSize:NSMakeSize(self.window.frame.size.width, (DEFAULT_WINDOW_HEIGHT + [self learningViewHeight]))];
+        [self.window setContentMaxSize:NSMakeSize(self.window.frame.size.width, (DEFAULT_WINDOW_HEIGHT + [self learningViewHeight]))];
     }
         
     //resize
     [self.window setFrame:windowFrame display:YES animate:!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion];
+    
+    return;
+}
+
+//(per-app) learning mode: add inline section
+// a full-width 'Learn new connections…' disclosure at the bottom of the alert (below 'Details & Options')
+//  that reveals an explanation, a duration and a 'Start learning' button
+// note: section is anchored to the window's bottom, so the options view (top-anchored) opens above it
+-(void)addLearningControls
+{
+    //content view
+    NSView* content = self.window.contentView;
+    
+    //width (from alert's left margin, to 'Allow' button's right edge)
+    CGFloat width = NSMaxX(self.allowButton.frame) - 29;
+    
+    //section
+    // note: laid out top-down (flipped), its heights come from its controls
+    self.learnView = [[LearnSectionView alloc] initWithFrame:NSMakeRect(29, 0, width, 0)];
+    self.learnView.autoresizingMask = NSViewMaxYMargin;
+    
+    //separator
+    NSBox* separator = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, width, 1)];
+    separator.boxType = NSBoxSeparator;
+    [self.learnView addSubview:separator];
+    
+    //disclosure triangle
+    self.learnDisclosure = [[NSButton alloc] initWithFrame:NSMakeRect(0, 12, 13, 13)];
+    self.learnDisclosure.bezelStyle = NSBezelStyleDisclosure;
+    [self.learnDisclosure setButtonType:NSButtonTypePushOnPushOff];
+    self.learnDisclosure.title = @"";
+    self.learnDisclosure.target = self;
+    self.learnDisclosure.action = @selector(toggleLearningView:);
+    [self.learnView addSubview:self.learnDisclosure];
+    
+    //title (also toggles)
+    NSButton* title = [NSButton buttonWithTitle:NSLocalizedString(@"Learn new connections…", @"Learn new connections…") target:self action:@selector(toggleLearningView:)];
+    title.bordered = NO;
+    title.font = [NSFont systemFontOfSize:13];
+    title.contentTintColor = NSColor.controlAccentColor;
+    [title sizeToFit];
+    title.frame = NSMakeRect(16, 10, NSWidth(title.frame), 17);
+    [self.learnView addSubview:title];
+    
+    //content (shown when expanded)
+    // below the title row
+    self.learnContent = [[LearnSectionView alloc] initWithFrame:NSMakeRect(0, NSMaxY(title.frame) + 9, width, 0)];
+    self.learnContent.hidden = YES;
+    
+    //explanation
+    NSTextField* info = [NSTextField wrappingLabelWithString:[NSString stringWithFormat:NSLocalizedString(@"Allow new connections from %@ and save an allow rule for each host and port. Connections that a rule blocks aren't learned. When the time is up, alerts are shown again.", @"Allow new connections from %@ and save an allow rule for each host and port. Connections that a rule blocks aren't learned. When the time is up, alerts are shown again."), self.alert[KEY_PROCESS_NAME]]];
+    info.font = [NSFont systemFontOfSize:12];
+    info.textColor = NSColor.secondaryLabelColor;
+    //sized to fit its (localized) text
+    info.preferredMaxLayoutWidth = width - 16;
+    info.frame = NSMakeRect(16, 0, width - 16, ceil(info.fittingSize.height));
+    [self.learnContent addSubview:info];
+    
+    //row of duration & 'start learning', below explanation
+    // tall enough for its tallest control, the (allow-sized) button
+    CGFloat rowHeight = NSHeight(self.allowButton.frame);
+    CGFloat rowMidY = NSMaxY(info.frame) + 6 + rowHeight/2;
+    
+    //duration label
+    NSTextField* label = [NSTextField labelWithString:NSLocalizedString(@"Duration:", @"Duration:")];
+    label.font = [NSFont systemFontOfSize:13];
+    [label sizeToFit];
+    label.frame = NSMakeRect(16, rowMidY - NSHeight(label.frame)/2, NSWidth(label.frame), NSHeight(label.frame));
+    [self.learnContent addSubview:label];
+    
+    //duration
+    self.learnDuration = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(NSMaxX(label.frame) + 8, rowMidY - 25/2.0, 130, 25) pullsDown:NO];
+    for(NSNumber* minutes in @[@15, @30, @60])
+    {
+        [self.learnDuration addItemWithTitle:(60 == minutes.intValue) ? NSLocalizedString(@"1 hour", @"1 hour") : [NSString stringWithFormat:NSLocalizedString(@"%@ minutes", @"%@ minutes"), minutes]];
+        self.learnDuration.lastItem.tag = minutes.integerValue;
+    }
+    [self.learnContent addSubview:self.learnDuration];
+    
+    //'start learning' button
+    NSButton* start = [NSButton buttonWithTitle:NSLocalizedString(@"Start learning", @"Start learning") target:self action:@selector(startLearning:)];
+    //styled like 'Block'/'Allow' (glass is applied later, w/ theirs)
+    start.bezelStyle = self.allowButton.bezelStyle;
+    start.controlSize = self.allowButton.controlSize;
+    start.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    [start sizeToFit];
+    //on duration's row, right-aligned (and same size) w/ 'Allow' button
+    CGFloat startWidth = MAX(NSWidth(start.frame), NSWidth(self.allowButton.frame));
+    start.frame = NSMakeRect(width - startWidth, rowMidY - rowHeight/2, startWidth, rowHeight);
+    [self.learnContent addSubview:start];
+    
+    //content's height (w/ bottom margin)
+    NSRect contentFrame = self.learnContent.frame;
+    contentFrame.size.height = NSMaxY(start.frame) + 14;
+    self.learnContent.frame = contentFrame;
+    
+    [self.learnView addSubview:self.learnContent];
+    [content addSubview:self.learnView];
+    
+    //grow window for (collapsed) section
+    [self resizeForLearning:[self learningViewHeight]];
+    
+    return;
+}
+
+//(per-app) learning mode: height its section adds
+-(CGFloat)learningViewHeight
+{
+    //none
+    if(nil == self.learnView) return 0;
+    
+    //title row (content starts below it), plus content when shown
+    return NSMinY(self.learnContent.frame) + (self.learnContent.hidden ? 0 : NSHeight(self.learnContent.frame));
+}
+
+//(per-app) learning mode: grow/shrink window by delta (keeping its top edge)
+// and size the (bottom-anchored) section to fill it
+-(void)resizeForLearning:(CGFloat)delta
+{
+    //options' height (if shown)
+    CGFloat optionsHeight = (NSControlStateValueOn == self.showOptions.state) ? NSHeight(self.options.frame) : 0;
+    
+    //new (fixed) size
+    CGFloat height = DEFAULT_WINDOW_HEIGHT + optionsHeight + [self learningViewHeight];
+    [self.window setContentMinSize:NSMakeSize(self.window.frame.size.width, height)];
+    [self.window setContentMaxSize:NSMakeSize(self.window.frame.size.width, height)];
+    
+    //resize window
+    NSRect windowFrame = self.window.frame;
+    windowFrame.size.height += delta;
+    windowFrame.origin.y -= delta;
+    [self.window setFrame:windowFrame display:YES];
+    
+    //size section
+    NSRect frame = self.learnView.frame;
+    frame.origin.y = 0;
+    frame.size.height = [self learningViewHeight];
+    self.learnView.frame = frame;
+    
+    return;
+}
+
+//(per-app) learning mode: show/hide section's content
+-(IBAction)toggleLearningView:(id)sender
+{
+    //show?
+    BOOL show = self.learnContent.hidden;
+    
+    //(re)sync disclosure (title also toggles)
+    self.learnDisclosure.state = show ? NSControlStateValueOn : NSControlStateValueOff;
+    
+    //show/hide
+    self.learnContent.hidden = !show;
+    
+    //resize
+    [self resizeForLearning:show ? NSHeight(self.learnContent.frame) : -NSHeight(self.learnContent.frame)];
+    
+    return;
+}
+
+//(per-app) learning mode: allow & start learning
+-(IBAction)startLearning:(id)sender
+{
+    //keep self alive
+    // as responding removes it from the alerts dictionary (its only owner)
+    AlertWindowController* keepAlive = self;
+    
+    //set duration (popup's items are tagged w/ minutes)
+    self.learnSeconds = self.learnDuration.selectedTag * 60;
+    
+    //dbg msg
+    os_log_debug(logHandle, "user started learning mode (%ld seconds)", (long)self.learnSeconds);
+    
+    //respond as 'allow'
+    [self handleUserResponse:self.allowButton];
+    
+    //unset
+    // as response might not have been sent (e.g. bailed on input error), so a later 'Allow' doesn't learn
+    keepAlive.learnSeconds = 0;
     
     return;
 }

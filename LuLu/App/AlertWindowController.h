@@ -111,6 +111,16 @@
 //show options button
 @property (weak) IBOutlet NSButton* showOptions;
 
+//(per-app) learning mode: inline controls
+@property (strong) NSButton* learnDisclosure;
+@property (strong) NSView* learnView;
+@property (strong) NSView* learnContent;
+@property (strong) NSPopUpButton* learnDuration;
+
+//(per-app) learning mode: seconds to learn (0: don't)
+// note: only set while responding via 'Start learning'
+@property NSInteger learnSeconds;
+
 //endpoint (e.g. domain)
 @property(nonatomic, retain)NSString* endpoint;
 
@@ -125,5 +135,11 @@
 
 //set wrapping
 -(void)setWrapping:(NSTextView *)textView;
+
+//(per-app) learning mode: show/hide inline controls
+-(IBAction)toggleLearningView:(id)sender;
+
+//(per-app) learning mode: allow and start learning
+-(IBAction)startLearning:(id)sender;
 
 @end

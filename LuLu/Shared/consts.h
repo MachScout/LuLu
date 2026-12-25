@@ -225,6 +225,10 @@ typedef NS_ENUM(NSInteger, EndpointType) {
 // not really a 'pref' but need to save it
 #define PREF_ALERT_SHOW_OPTIONS @"alertShowOptions"
 
+//show alert's (per-app) learning section
+// not really a 'pref' but need to save it
+#define PREF_ALERT_SHOW_LEARNING @"alertShowLearning"
+
 //rule scope
 // not really a 'pref' but need to save it
 #define PREF_ALERT_LAST_RULE_SCOPE @"alertLastRuleScope"
