@@ -41,3 +41,11 @@ This directory contains tests for the passive mode FQDN rule creation improvemen
 - `test_passive_mode_improvements.m` - Comprehensive test suite
 - `run_passive_mode_tests.sh` - Build and run script
 - `README.md` - This file
+
+# Per-App Learning Mode Tests
+
+`test_learning_sessions.m` tests `Extension/LearningSessions.m` (compiled directly, no copy): sessions start/expire per process key, other apps are unaffected, invalid input is ignored, and concurrent access is safe.
+
+```bash
+./run_learning_sessions_tests.sh
+```
