@@ -49,3 +49,14 @@ This directory contains tests for the passive mode FQDN rule creation improvemen
 ```bash
 ./run_learning_sessions_tests.sh
 ```
+
+`test_learning_mode_flows.m` tests learning mode end-to-end, through the extension's real `-[FilterDataProvider processEvent:]`: the extension's sources are compiled in (minus `main.m`), and fake outbound flows from the test process are fed in. Rules and preferences are subclassed so nothing is read from or written to disk. It checks:
+
+- a learning program's new connections are allowed and saved as host/port/protocol rules (counted by its session)
+- every combination of learning mode (on/off), a session (yes/no) and passive mode (off, allow, block, each w/ and w/o 'create rules'): passive mode, when on, always wins; otherwise a connection is learned only w/ learning mode on and a session for that program
+- saved (block or allow) rules win in every mode, and nothing is added
+- another program's session doesn't make this one learn, and expired or stopped sessions learn nothing
+
+```bash
+./run_learning_mode_flow_tests.sh
+```
