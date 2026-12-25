@@ -17,6 +17,7 @@
 @import NetworkExtension;
 
 #import <mach/mach.h>
+#import <stdatomic.h>
 
 //extension's globals (rules, alerts, preferences, provider, ...)
 #import "main.h"
@@ -43,15 +44,20 @@ typedef NS_ENUM(NSInteger, FlowVerdict) {
 //(private) flow handling, under test
 @interface FilterDataProvider (Testing)
 -(FlowVerdict)processEvent:(NEFilterFlow*)flow;
+-(void)reapDeadFlows;
 -(void)learnedRulesChanged;
 @end
 
 #pragma mark test doubles
 
 //rules that are never loaded or saved
+static atomic_int saveCount = 0;
+
 @interface TestRules : Rules
 //called on each save
 @property(nonatomic, copy) void (^onSave)(void);
+//saving fails?
+@property(nonatomic) BOOL saveFails;
 //called (once) after the next lookup of a rule, e.g. to add one while a flow is being handled
 @property(nonatomic, copy) void (^afterFind)(void);
 @end
@@ -60,8 +66,9 @@ typedef NS_ENUM(NSInteger, FlowVerdict) {
 -(BOOL)load { return YES; }
 -(BOOL)save
 {
+    atomic_fetch_add(&saveCount, 1);
     if(nil != self.onSave) self.onSave();
-    return YES;
+    return (YES != self.saveFails);
 }
 -(Rule*)find:(Process*)process flow:(NEFilterSocketFlow*)flow
 {
@@ -138,13 +145,14 @@ static BOOL saveAndNotify = NO;
 static NSDictionary* deliveredAlert = nil;
 static NSUInteger deliveredAlertCount = 0;
 static void (^alertReply)(NSDictionary*) = nil;
+static atomic_int rulesChangedCount = 0;
 
 @interface TestUserClient : XPCUserClient
 @end
 
 @implementation TestUserClient
 -(BOOL)isConnected { return YES; }
--(void)rulesChanged { }
+-(void)rulesChanged { atomic_fetch_add(&rulesChangedCount, 1); }
 -(BOOL)deliverAlert:(NSDictionary*)alert reply:(void (^)(NSDictionary*))reply
 {
     deliveredAlertCount++;
@@ -334,6 +342,18 @@ static NSArray* xpcSessions(void)
     __block NSArray* sessions = nil;
     [[[XPCDaemon alloc] init] getLearningSessions:^(NSArray* reply) { sessions = reply; }];
     return sessions;
+}
+
+//wait until the app was told rules changed, a number of times (in total)
+static BOOL waitUntilTold(int times)
+{
+    NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+    while(times > atomic_load(&rulesChangedCount))
+    {
+        if([deadline timeIntervalSinceNow] < 0) return NO;
+        [NSThread sleepForTimeInterval:0.05];
+    }
+    return YES;
 }
 
 #pragma mark scenarios (passive mode x learning mode)
@@ -749,6 +769,44 @@ int main(int argc, const char* argv[])
         dispatch_group_wait(work, DISPATCH_TIME_FOREVER);
         check(-1 == sessionRules(), @"profile transition ends the session after the save");
 
+        //learned rules aren't saved while handling the flow (that's under the provider lock)
+        // but are before a profile transition, which replaces the (in-memory) rules
+        reset(nil);
+        provider.learnedRulesUnsaved = NO;
+        __block int saves = 0;
+        __block BOOL savedRule = NO;
+        __block BOOL savedInSession = NO;
+        ((TestRules*)rules).onSave = ^{
+            saves++;
+            savedRule = (nil != ruleFor(@"example.com", @"443"));
+            savedInSession = (-1 != sessionRules());
+        };
+        [provider processEvent:tcp];
+        check(nil != ruleFor(@"example.com", @"443"), @"learned rule is added (in memory)");
+        check(0 == saves, @"learned rule isn't saved while its flow is handled");
+        [[[XPCDaemon alloc] init] addProfile:@"Work" preferences:@{PREF_LEARNING_MODE:@YES} reply:^(BOOL added) { }];
+        check(1 == saves && savedRule, @"profile transition saves the unsaved learned rule");
+        check(savedInSession, @"learned rule is saved before the transition ends the session");
+        [[[XPCDaemon alloc] init] addProfile:@"Home" preferences:@{PREF_LEARNING_MODE:@YES} reply:^(BOOL added) { }];
+        check(1 == saves, @"nothing unsaved: next profile transition doesn't save again");
+        ((TestRules*)rules).onSave = nil;
+
+        //saving fails: (periodically) tried again, but never into another profile
+        reset(nil);
+        provider.learnedRulesUnsaved = NO;
+        ((TestRules*)rules).saveFails = YES;
+        [provider processEvent:tcp];
+        [provider saveLearnedRules];
+        check(YES == provider.learnedRulesUnsaved, @"saving learned rule fails: it's still unsaved");
+        ((TestRules*)rules).saveFails = NO;
+        atomic_store(&saveCount, 0);
+        [provider reapDeadFlows];
+        check((1 == atomic_load(&saveCount)) && (YES != provider.learnedRulesUnsaved), @"saving learned rule fails: tried again (every minute)");
+        ((TestRules*)rules).saveFails = YES;
+        [provider processEvent:udp];
+        [[[XPCDaemon alloc] init] addProfile:@"Work" preferences:@{PREF_LEARNING_MODE:@YES} reply:^(BOOL added) { }];
+        check(YES != provider.learnedRulesUnsaved, @"saving learned rule fails, then profile changes: not saved into the new one");
+
         //(slow) preference update, e.g. as it downloads a list
         // a learning program's connection isn't held up meanwhile ...as then all others would be too
         reset(nil);
@@ -868,6 +926,39 @@ int main(int argc, const char* argv[])
         check(-1 == sessionRules(), @"'Allow': no session");
         check(RULE_STATE_ALLOW == processRule().action.intValue, @"'Allow': (process-wide) allow rule");
         check([@NO isEqual:resumedAs(alerted)], @"'Allow': alerted connection allowed");
+
+        //learned rules are saved (at most) once a second, and the app is told every few seconds
+        printf("\n  saving learned rules & telling the app:\n");
+        reset(nil);
+        saveAndNotify = YES;
+        provider.learnedRulesUnsaved = NO;
+        atomic_store(&saveCount, 0);
+        atomic_store(&rulesChangedCount, 0);
+        XPCUserClient* client = alerts.xpcUserClient;
+        alerts.xpcUserClient = [[TestUserClient alloc] init];
+        for(int port = 7001; port <= 7010; port++)
+        {
+            [provider processEvent:flowTo(@"93.184.216.34", @"example.com", [NSString stringWithFormat:@"%d", port], IPPROTO_TCP)];
+        }
+        check((10 == sessionRules()) && (0 == atomic_load(&saveCount)) && (0 == atomic_load(&rulesChangedCount)), @"10 learned rules at once: not saved, and app not told yet");
+        [NSThread sleepForTimeInterval:2];
+        check((1 == atomic_load(&saveCount)) && (0 == atomic_load(&rulesChangedCount)), @"10 learned rules at once: saved once (a second later)");
+        check(waitUntilTold(1) && (1 == atomic_load(&rulesChangedCount)), @"10 learned rules at once: app told once (a few seconds later)");
+        [provider processEvent:flowTo(@"93.184.216.34", @"example.com", @"7011", IPPROTO_TCP)];
+        check(waitUntilTold(2) && (2 == atomic_load(&saveCount)), @"another learned rule later: saved, and app told again");
+        saveAndNotify = NO;
+        alerts.xpcUserClient = client;
+
+        //filter stopped (e.g. extension is disabled, or replaced), so it'll exit
+        // note: last, as it does so via the main queue (that isn't run here)
+        printf("\n  stopping the filter:\n");
+        reset(nil);
+        provider.learnedRulesUnsaved = NO;
+        atomic_store(&saveCount, 0);
+        __block int savesWhenStopped = -1;
+        [provider processEvent:tcp];
+        [provider stopFilterWithReason:NEProviderStopReasonProviderDisabled completionHandler:^{ savesWhenStopped = atomic_load(&saveCount); }];
+        check(1 == savesWhenStopped, @"unsaved learned rule is saved first");
 
         printf("\n%s (%d failure(s))\n", (0 == failures) ? "✅ all passed" : "❌ failed", failures);
     }

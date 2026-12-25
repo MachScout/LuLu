@@ -59,6 +59,8 @@ This directory contains tests for the passive mode FQDN rule creation improvemen
 - a learned rule that the user deletes or disables isn't created again by its session, and a rule added while a connection is being handled applies to it
 - a rule limited to a protocol (e.g. a learned one) still applies after a rule is created for another protocol: by passive mode, an alert's answer, or w/o a client. If there's no such rule, those rules are for any protocol
 - imported rules can be limited to a protocol, but only a valid one
+- learned rules are saved at most once a second, and the app is told about them every few seconds (many at once → one save, one notification)
+- a failed save is tried again (but not into another profile), and stopping the filter saves first
 - a slow preference update (e.g. that downloads a list) doesn't hold up a learning program's connections
 - answering an alert: 'Start learning' starts a session (no user rule) and learns the alerted connection; if learning was turned off (or passive mode on) while the alert was shown, just that connection is allowed (no rule); 'Block' and 'Allow' create their usual rules
 - another program's session doesn't make this one learn, and expired or stopped sessions learn nothing
