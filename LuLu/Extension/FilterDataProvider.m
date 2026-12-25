@@ -407,6 +407,8 @@ bail:
     //token
     static dispatch_once_t onceToken = 0;
     
+    NSUInteger learningProfileGeneration = self.learningProfileGeneration;
+
     //grab console user
     consoleUser = getConsoleUser();
 
@@ -687,7 +689,8 @@ bail:
 
         @synchronized(self)
         {
-            if( (NO == process.deleted) &&
+            if( (learningProfileGeneration == self.learningProfileGeneration) &&
+                (NO == process.deleted) &&
                 (YES == [self isLearningAllowed]) &&
                 (YES == [self.learningSessions isLearning:process.key]) )
             {
@@ -890,7 +893,7 @@ bail:
                 verdict = kFlowVerdictPause;
 
                 //create/deliver alert
-                [self alert:(NEFilterSocketFlow*)flow process:process];
+                [self alert:(NEFilterSocketFlow*)flow process:process learningProfileGeneration:learningProfileGeneration];
             }
             //other rules for this process?
             else if(0 != [rules ruleCountForKey:process.key])
@@ -910,7 +913,7 @@ bail:
                 verdict = kFlowVerdictPause;
 
                 //create/deliver alert
-                [self alert:(NEFilterSocketFlow*)flow process:process];
+                [self alert:(NEFilterSocketFlow*)flow process:process learningProfileGeneration:learningProfileGeneration];
             }
             //otherwise its a apple binary
             // not on graylist and w/ no other rules, so allow
@@ -1066,7 +1069,7 @@ bail:
         
     //create/deliver alert
     // note: handles response + next/any related flow
-    [self alert:(NEFilterSocketFlow*)flow process:process];
+    [self alert:(NEFilterSocketFlow*)flow process:process learningProfileGeneration:learningProfileGeneration];
     
 bail:
     
@@ -1084,7 +1087,7 @@ bail:
 
 //1. Create and deliver alert
 //2. Handle response (and process other shown alerts, etc.)
--(void)alert:(NEFilterSocketFlow*)flow process:(Process*)process
+-(void)alert:(NEFilterSocketFlow*)flow process:(Process*)process learningProfileGeneration:(NSUInteger)learningProfileGeneration
 {
     //alert
     NSMutableDictionary* alert = nil;
@@ -1149,15 +1152,25 @@ bail:
         BOOL learnRequested = ( (RULE_STATE_BLOCK != [alert[KEY_ACTION] unsignedIntValue]) &&
                                 ([alert[KEY_LEARN_DURATION] integerValue] > 0) );
         BOOL learn = NO;
+        BOOL staleLearningReply = NO;
         @synchronized(strongSelf)
         {
-            learn = (learnRequested && !deleted &&
+            staleLearningReply = (learnRequested && learningProfileGeneration != strongSelf.learningProfileGeneration);
+            learn = (learnRequested && !deleted && !staleLearningReply &&
                      [strongSelf isLearningAllowed]);
             if(learn)
             {
                 os_log(logHandle, "starting learning mode for %{public}@ (%ld seconds)", path, (long)[alert[KEY_LEARN_DURATION] integerValue]);
                 [strongSelf.learningSessions start:key path:path duration:[alert[KEY_LEARN_DURATION] integerValue]];
             }
+        }
+        // A learning reply from an earlier profile leaves the original flow queued
+        // for the active profile to evaluate along with the related flows.
+        if(staleLearningReply)
+        {
+            [alerts removeShown:key];
+            [strongSelf processRelatedFlow:key];
+            return;
         }
 
         //'once' (or learning that's no longer allowed)? no rule created
@@ -1655,6 +1668,8 @@ bail:
 }
 
 //(per-app) learning mode: save learned rules that haven't been saved yet
+// under the provider lock, so they're never written out during a profile transition
+// note: also called (w/ the lock held) right before a profile transition, as that replaces the (in-memory) rules
 -(void)saveLearnedRules
 {
     @synchronized(self)
@@ -1674,6 +1689,28 @@ bail:
         //saved
         self.learnedRulesUnsaved = NO;
     }
+}
+
+//(per-app) learning mode: end all sessions, if learning is no longer allowed
+// called when preferences change, so turning learning mode off (or passive mode on) stops everything
+-(void)stopLearningIfNotAllowed
+{
+    if(YES != [self isLearningAllowed]) [self.learningSessions stopAll];
+}
+
+//(per-app) learning mode: end all sessions, as the current profile changed
+// they were started under the previous profile (its rules & prefs), so mustn't learn into the new one
+// note: called w/ the provider lock held
+-(void)learningProfileChanged
+{
+    //flows & alerts from before are now stale
+    self.learningProfileGeneration++;
+    
+    //any (still) unsaved rules were the previous profile's
+    self.learnedRulesUnsaved = NO;
+    
+    //end sessions
+    [self.learningSessions stopAll];
 }
 
 //is there a rule that'd match a flow, but is limited to another protocol?

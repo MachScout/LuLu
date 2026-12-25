@@ -32,6 +32,9 @@
 //per-app (temporary) learning sessions
 @property(nonatomic, retain)LearningSessions* learningSessions;
 
+// Changes under the provider lock alongside profile transitions and session changes.
+@property(atomic)NSUInteger learningProfileGeneration;
+
 //learned rules added (in memory), but not saved yet
 // note: only accessed under the provider lock
 @property(nonatomic)BOOL learnedRulesUnsaved;
@@ -47,6 +50,13 @@
 
 //is (per-app) learning mode allowed?
 -(BOOL)isLearningAllowed;
+
+//(per-app) learning mode: end all sessions, if learning is no longer allowed
+-(void)stopLearningIfNotAllowed;
+
+//(per-app) learning mode: end all sessions, as the current profile changed
+// note: called w/ the provider lock held
+-(void)learningProfileChanged;
 
 //create (and optionally save) a passive rule for a flow's specific endpoint
 -(BOOL)addEndpointRule:(Process*)process flow:(NEFilterSocketFlow*)flow action:(NSNumber*)action learned:(BOOL)learned save:(BOOL)save;

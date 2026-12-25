@@ -74,10 +74,19 @@ extern os_log_t logHandle;
     os_log_debug(logHandle, "XPC request: '%s' (%{public}@)", __PRETTY_FUNCTION__, updates);
     
     //call into prefs obj
+    // note: not under the provider lock, as this might download a (remote) list
+    //       ...while a learning program's flow would wait for the lock, holding up all other flows
     if(YES != [preferences update:updates replace:NO])
     {
         //err msg
         os_log_error(logHandle, "ERROR: failed to updates to preferences");
+    }
+    
+    //learning mode turned off (or passive mode on)?
+    // end all (per-app) learning sessions
+    @synchronized(provider)
+    {
+        [provider stopLearningIfNotAllowed];
     }
     
     //reply w/ prefs
@@ -351,7 +360,17 @@ bail:
     
     @synchronized(provider)
     {
+        //save any (not yet saved) learned rules
+        // as they belong to the current profile, whose (in-memory) rules might be replaced
+        [provider saveLearnedRules];
+
+        NSString* previousProfile = [preferences getCurrentProfile];
         wasAdded = [profiles add:name preferences:newPreferences];
+        NSString* currentProfile = [preferences getCurrentProfile];
+        if(wasAdded || (previousProfile != currentProfile && ![previousProfile isEqualToString:currentProfile]))
+        {
+            [provider learningProfileChanged];
+        }
 
         if(!wasAdded)
         {
@@ -381,6 +400,9 @@ bail:
 
     //full path
     NSString* newProfilePath = nil;
+
+    //current profile (before switching)
+    NSString* currentProfile = nil;
 
     //directory flag
     BOOL isDirectory = NO;
@@ -414,6 +436,14 @@ bail:
             }
         }
 
+        //save any (not yet saved) learned rules
+        // as they belong to the current profile, whose (in-memory) rules might be replaced
+        [provider saveLearnedRules];
+
+        //grab current profile
+        // to tell if it's actually changing
+        currentProfile = [preferences getCurrentProfile];
+
         //set
         [profiles set:newProfilePath];
 
@@ -422,6 +452,20 @@ bail:
 
         //reload prefs
         [preferences load];
+
+        //switched to another profile?
+        // end all (per-app) learning sessions, as they were started under the previous one (its rules & prefs)
+        if( (newProfilePath != currentProfile) &&
+            (YES != [newProfilePath isEqualToString:currentProfile]) )
+        {
+            [provider learningProfileChanged];
+        }
+        //(re)selected the current one
+        // keep sessions, unless learning is (per its reloaded prefs) no longer allowed
+        else
+        {
+            [provider stopLearningIfNotAllowed];
+        }
 
         //happy
         wasSet = YES;
@@ -444,6 +488,9 @@ bail:
     //flag
     BOOL wasDeleted = NO;
     
+    //current profile (before deletion)
+    NSString* currentProfile = nil;
+    
     //dbg msg
     os_log_debug(logHandle, "XPC request: '%s' with name: %{public}@", __PRETTY_FUNCTION__, name);
     
@@ -457,12 +504,28 @@ bail:
 
     @synchronized(provider)
     {
+        //save any (not yet saved) learned rules
+        // as they belong to the current profile, whose (in-memory) rules might be replaced
+        [provider saveLearnedRules];
+
+        //grab current profile
+        // to tell if the deleted profile was the current one
+        currentProfile = [preferences getCurrentProfile];
+
         //delete profile
         if(YES != [profiles delete:name])
         {
             //err msg
             os_log_error(logHandle, "ERROR: failed to delete profile");
             goto bail;
+        }
+
+        //deleted the current profile?
+        // end all (per-app) learning sessions, as the default profile (its rules & prefs) is now current
+        if( (nil != currentProfile) &&
+            (YES != [currentProfile isEqualToString:[preferences getCurrentProfile]]) )
+        {
+            [provider learningProfileChanged];
         }
 
         //happy
