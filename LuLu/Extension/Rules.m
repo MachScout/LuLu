@@ -718,6 +718,13 @@ bail:
 //find (matching) rule
 -(Rule*)find:(Process*)process flow:(NEFilterSocketFlow*)flow
 {
+    return [self find:process flow:flow otherProtocol:NO];
+}
+
+//find (matching) rule
+// or, w/ 'otherProtocol' set, a rule that'd match but is limited to another protocol
+-(Rule*)find:(Process*)process flow:(NEFilterSocketFlow*)flow otherProtocol:(BOOL)otherProtocol
+{
     //matching rule
     Rule* matchingRule = nil;
     
@@ -881,7 +888,8 @@ bail:
             for(Rule* rule in rules)
             {
                 //skip rules limited to another protocol
-                if(rule.matchProtocol && (rule.protocol.intValue != flow.socketProtocol)) continue;
+                // ...or if that's what we're looking for, all others
+                if(otherProtocol != (rule.matchProtocol && (rule.protocol.intValue != flow.socketProtocol))) continue;
 
                 //set flag: any port ('*')
                 portAny = [rule.endpointPort isEqualToString:VALUE_ANY];

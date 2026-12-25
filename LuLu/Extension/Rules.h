@@ -53,6 +53,11 @@
 //find (matching) rule
 -(Rule*)find:(Process*)process flow:(NEFilterSocketFlow*)flow;
 
+//find (matching) rule
+// or, w/ 'otherProtocol' set, a rule that'd match but is limited to another protocol
+//  e.g. a (learned) rule for TCP, while the flow is UDP
+-(Rule*)find:(Process*)process flow:(NEFilterSocketFlow*)flow otherProtocol:(BOOL)otherProtocol;
+
 //disable (or re-enable)
 -(BOOL)toggleRule:(NSString*)key rule:(NSString*)uuid state:(NSNumber*)state;
 

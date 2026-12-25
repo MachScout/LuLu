@@ -333,7 +333,7 @@ bail:
 //no user/client to show an alert to
 // allow the flow, but create a (passive) rule so the user can review it later
 // note: used by every alert-requiring path, so a flow is never left paused w/ no one to answer
--(FlowVerdict)allowNoClient:(Process*)process
+-(FlowVerdict)allowNoClient:(Process*)process flow:(NEFilterSocketFlow*)flow
 {
     //rule info
     NSMutableDictionary* info = nil;
@@ -346,6 +346,13 @@ bail:
 
     //add process cs info?
     if(nil != process.csInfo) info[KEY_CS_INFO] = process.csInfo;
+
+    //limit to flow's protocol?
+    if(YES == [self hasOtherProtocolRule:process flow:flow])
+    {
+        info[KEY_PROTOCOL] = [NSNumber numberWithInt:flow.socketProtocol];
+        info[KEY_MATCH_PROTOCOL] = @YES;
+    }
 
     //create and add rule
     // note: no 'rulesChanged' broadcast — there's no connected client to receive it;
@@ -803,7 +810,7 @@ bail:
                 // allow + create rule, so the flow isn't left paused w/ no one to answer
                 if(NO == canAlert)
                 {
-                    verdict = [self allowNoClient:process];
+                    verdict = [self allowNoClient:process flow:(NEFilterSocketFlow*)flow];
                     goto bail;
                 }
 
@@ -823,7 +830,7 @@ bail:
                 // allow + create rule, so the flow isn't left paused w/ no one to answer
                 if(NO == canAlert)
                 {
-                    verdict = [self allowNoClient:process];
+                    verdict = [self allowNoClient:process flow:(NEFilterSocketFlow*)flow];
                     goto bail;
                 }
 
@@ -981,7 +988,7 @@ bail:
     // allow, but create a rule for review
     if(NO == canAlert)
     {
-        verdict = [self allowNoClient:process];
+        verdict = [self allowNoClient:process flow:(NEFilterSocketFlow*)flow];
         goto bail;
     }
 
@@ -1088,6 +1095,15 @@ bail:
         {
             //init rule
             rule = [[Rule alloc] init:alert];
+
+            //for (just) this endpoint?
+            // limit to flow's protocol, if there's a rule for another one
+            if( (nil != strongFlow) &&
+                (nil != rule.protocol) &&
+                (ACTION_SCOPE_ENDPOINT == rule.scope.intValue) )
+            {
+                rule.matchProtocol = [strongSelf hasOtherProtocolRule:process flow:strongFlow];
+            }
 
             //add / save
             [rules add:rule save:![rule isTemporary]];
@@ -1504,6 +1520,14 @@ bail:
     return process;
 }
 
+//is there a rule that'd match a flow, but is limited to another protocol?
+// e.g. a (learned) rule for TCP, while flow is UDP ...so there was no match, and a rule is about to be created
+// if so, that rule must be limited to the flow's protocol too, as otherwise it (being last) would override the other one
+-(BOOL)hasOtherProtocolRule:(Process*)process flow:(NEFilterSocketFlow*)flow
+{
+    return (nil != [rules find:process flow:flow otherProtocol:YES]);
+}
+
 //create (and save) a passive rule for a flow's specific endpoint (host, port, protocol)
 // used by passive mode (w/ 'create rules' set)
 -(BOOL)addEndpointRule:(Process*)process flow:(NEFilterSocketFlow*)flow action:(NSNumber*)action
@@ -1527,6 +1551,9 @@ bail:
     if(flow.socketProtocol > 0)
     {
         info[KEY_PROTOCOL] = [NSNumber numberWithInt:flow.socketProtocol];
+        
+        //limit rule to it?
+        info[KEY_MATCH_PROTOCOL] = @(YES == [self hasOtherProtocolRule:process flow:flow]);
     }
 
     //add process cs info?
