@@ -139,6 +139,7 @@ EndpointType endpointTypeForAddress(NSString* address)
         
         //set proto
         self.protocol = info[KEY_PROTOCOL];
+        self.matchProtocol = [info[KEY_MATCH_PROTOCOL] boolValue];
     
         //set type
         self.type = info[KEY_TYPE];
@@ -345,6 +346,8 @@ EndpointType endpointTypeForAddress(NSString* address)
         NSNumber* endpointAddrType = [decoder decodeObjectOfClass:[NSNumber class] forKey:NSStringFromSelector(@selector(isEndpointAddrRegex))];
         self.isEndpointAddrRegex = (nil != endpointAddrType) ? endpointAddrType.integerValue : endpointTypeForAddress(self.endpointAddr);
         self.endpointHost = [decoder decodeObjectOfClass:[NSString class] forKey:NSStringFromSelector(@selector(endpointHost))];
+        self.protocol = [decoder decodeObjectOfClass:[NSNumber class] forKey:KEY_PROTOCOL];
+        self.matchProtocol = [decoder decodeBoolForKey:KEY_MATCH_PROTOCOL];
         self.endpointPort = [decoder decodeObjectOfClass:[NSString class] forKey:NSStringFromSelector(@selector(endpointPort))];
         
         self.type = [decoder decodeObjectOfClass:[NSNumber class] forKey:NSStringFromSelector(@selector(type))];
@@ -375,6 +378,8 @@ EndpointType endpointTypeForAddress(NSString* address)
     
     [encoder encodeObject:self.endpointAddr forKey:NSStringFromSelector(@selector(endpointAddr))];
     [encoder encodeObject:self.endpointHost forKey:NSStringFromSelector(@selector(endpointHost))];
+    if(self.matchProtocol) [encoder encodeObject:self.protocol forKey:KEY_PROTOCOL];
+    [encoder encodeBool:self.matchProtocol forKey:KEY_MATCH_PROTOCOL];
     [encoder encodeObject:self.endpointPort forKey:NSStringFromSelector(@selector(endpointPort))];
     //endpoint addr match type
     // note: encoded as an object (not a primitive), so it can be decoded w/o any chance of a
@@ -586,6 +591,9 @@ bail:
         [json appendFormat:@"\"%@\" : \"%@\",", NSStringFromSelector(@selector(expiration)), [dateFormatter stringFromDate:self.expiration]];
     }
 
+    if(self.matchProtocol && nil != self.protocol) [json appendFormat:@"\"%@\" : %d,", KEY_PROTOCOL, self.protocol.intValue];
+    if(self.matchProtocol) [json appendFormat:@"\"%@\" : 1,", KEY_MATCH_PROTOCOL];
+
     //port
     [json appendFormat:@"\"%@\" : \"%@\",", NSStringFromSelector(@selector(endpointPort)), self.endpointPort];
     
@@ -787,6 +795,42 @@ bail:
             goto bail;
         }
         
+        //limited to a protocol?
+        // note: optional
+        value = info[KEY_MATCH_PROTOCOL];
+        if( (nil != value) &&
+            (YES != [value isKindOfClass:[NSNumber class]]) &&
+            (YES != [value isKindOfClass:[NSString class]]) )
+        {
+            //err msg
+            os_log_error(logHandle, "ERROR: 'matchProtocol' should be a number, not %@", [value class]);
+
+            self = nil;
+            goto bail;
+        }
+        self.matchProtocol = [value boolValue];
+
+        //protocol
+        // note: optional too
+        value = info[KEY_PROTOCOL];
+        if(YES == [value isKindOfClass:[NSString class]]) {
+            value = @([(NSString*)value integerValue]);
+        }
+        if(YES == [value isKindOfClass:[NSNumber class]]) {
+            self.protocol = value;
+        }
+
+        //...but not if limited to it, as w/o a (valid) one, rule would never match
+        if( (YES == self.matchProtocol) &&
+            ((self.protocol.intValue < 1) || (self.protocol.intValue > 255)) )
+        {
+            //err msg
+            os_log_error(logHandle, "ERROR: 'protocol' should be a number (1-255), not %{public}@", info[KEY_PROTOCOL]);
+
+            self = nil;
+            goto bail;
+        }
+
         self.endpointPort = info[NSStringFromSelector(@selector(endpointPort))];
         if(YES != [self.endpointPort isKindOfClass:[NSString class]])
         {

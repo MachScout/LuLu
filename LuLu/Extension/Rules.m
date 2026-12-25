@@ -685,6 +685,7 @@ bail:
         if( (YES == [existing.endpointAddr isEqualToString:rule.endpointAddr]) &&
             (YES == [existing.endpointPort isEqualToString:rule.endpointPort]) &&
             (existing.protocol.intValue == rule.protocol.intValue) &&
+            (existing.matchProtocol == rule.matchProtocol) &&
             (existing.action.intValue == rule.action.intValue) &&
             (existing.scope.intValue == rule.scope.intValue) ) return existing;
     }
@@ -879,6 +880,9 @@ bail:
             // note: * is a wildcard, meaning any match
             for(Rule* rule in rules)
             {
+                //skip rules limited to another protocol
+                if(rule.matchProtocol && (rule.protocol.intValue != flow.socketProtocol)) continue;
+
                 //set flag: any port ('*')
                 portAny = [rule.endpointPort isEqualToString:VALUE_ANY];
                 

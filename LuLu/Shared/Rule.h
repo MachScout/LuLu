@@ -79,6 +79,7 @@
 
 //protocol
 @property(nonatomic, retain)NSNumber* protocol;
+@property(nonatomic)BOOL matchProtocol;
 
 //is disabled
 @property(nonatomic, retain)NSNumber* isDisabled;

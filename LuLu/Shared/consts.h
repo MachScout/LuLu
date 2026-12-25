@@ -396,6 +396,7 @@ typedef NS_ENUM(NSInteger, SelfDefenseStatus)
 #define KEY_HOST_NAME @"hostName"
 #define KEY_URL @"url"
 #define KEY_PROTOCOL @"protocol"
+#define KEY_MATCH_PROTOCOL @"matchProtocol"
 #define KEY_ENDPOINT @"endpoint"
 
 #define KEY_INDEX @"index"
