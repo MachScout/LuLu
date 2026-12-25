@@ -110,6 +110,13 @@ enum menuItems
     self.statusItem.menu = menu;
     self.statusItem.menu.delegate = self;
     
+    //remove (per-app) learning mode item, of a previous status item
+    // as the menu is reused when the status item is (re)created, e.g. 'no icon mode' toggled
+    for(NSMenuItem* menuItem in menu.itemArray)
+    {
+        if(menuItem.action == @selector(showLearning:)) [menu removeItem:menuItem];
+    }
+    
     //set handler for each menu item
     [self setMenuHandler:menu];
     
@@ -122,6 +129,13 @@ enum menuItems
     
     //init profiles items/sub-menu
     [self setProfile];
+    
+    //(per-app) learning mode item
+    // after 'LuLu: enabled' / 'Profile:', shown (in 'menuWillOpen') only when programs are learning
+    self.learningItem = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(showLearning:) keyEquivalent:@""];
+    self.learningItem.target = self;
+    self.learningItem.hidden = YES;
+    [menu insertItem:self.learningItem atIndex:2];
     
     return;
 }
@@ -137,6 +151,39 @@ enum menuItems
         [self.popover performClose:nil];
     }
     
+    //update (per-app) learning mode item
+    [self updateLearningItem];
+    
+    return;
+}
+
+//update (per-app) learning mode item
+// shows how many programs are learning (hidden when none)
+// note: async, so the (open) menu is updated once the reply arrives
+-(void)updateLearningItem
+{
+    //get sessions
+    [xpcDaemonClient getLearningSessions:^(NSArray* sessions)
+    {
+        //none? hide
+        self.learningItem.hidden = (0 == sessions.count);
+        
+        //set title
+        self.learningItem.title = (1 == sessions.count) ?
+            NSLocalizedString(@"Learning: 1 program…", @"Learning: 1 program…") :
+            [NSString stringWithFormat:NSLocalizedString(@"Learning: %lu programs…", @"Learning: %lu programs…"), (unsigned long)sessions.count];
+    }];
+    
+    return;
+}
+
+//show (per-app) learning mode window
+-(void)showLearning:(id)sender
+{
+    //show
+    // note: window is owned by the app (delegate), as this object is gone when icon is hidden
+    [((AppDelegate*)[[NSApplication sharedApplication] delegate]) showLearning:nil];
+
     return;
 }
 

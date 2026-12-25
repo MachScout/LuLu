@@ -34,6 +34,9 @@
 //disabled flag
 @property BOOL isDisabled;
 
+//(per-app) learning mode: menu item (shows how many programs are learning)
+@property(nonatomic, retain)NSMenuItem* learningItem;
+
 /* METHODS */
 
 //remove status item
