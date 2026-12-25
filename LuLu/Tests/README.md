@@ -55,6 +55,8 @@ This directory contains tests for the passive mode FQDN rule creation improvemen
 - a learning program's new connections are allowed and saved as host/port/protocol rules (counted by its session)
 - every combination of learning mode (on/off), a session (yes/no) and passive mode (off, allow, block, each w/ and w/o 'create rules'): passive mode, when on, always wins; otherwise a connection is learned only w/ learning mode on and a session for that program
 - saved (block or allow) rules win in every mode, and nothing is added
+- a rule limited to a protocol (e.g. a learned one) still applies after a rule is created for another protocol: by passive mode, an alert's answer, or w/o a client. If there's no such rule, those rules are for any protocol
+- imported rules can be limited to a protocol, but only a valid one
 - another program's session doesn't make this one learn, and expired or stopped sessions learn nothing
 
 ```bash

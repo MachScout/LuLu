@@ -8,6 +8,7 @@
 //
 //  nothing touches disk: rules & preferences are subclassed to not load or save
 //  by default no client is connected, so flows that would alert are instead handled as 'no client' (allow, w/ process rule)
+//  except for the alert tests, which connect a (fake) client that captures the alert, and answer it as the app would
 //
 
 @import OSLog;
@@ -23,6 +24,7 @@
 #import "Process.h"
 #import "GrayList.h"
 #import "LearningSessions.h"
+#import "XPCUserClient.h"
 
 //log handle
 os_log_t logHandle = nil;
@@ -73,6 +75,10 @@ static NSString* currentProfilePath = nil;
 }
 @end
 
+//provider that records how (held) flows are resumed
+// flow -> 'drop'?
+static NSMutableDictionary<NSValue*, NSNumber*>* resumed = nil;
+
 //save learned rules & tell the app about them (later, as usual)?
 // off by default, so this doesn't happen in the middle of an unrelated check
 static BOOL saveAndNotify = NO;
@@ -84,6 +90,28 @@ static BOOL saveAndNotify = NO;
 -(void)learnedRulesChanged
 {
     if(YES == saveAndNotify) [super learnedRulesChanged];
+}
+-(void)resumeFlow:(NEFilterFlow*)flow withVerdict:(NEFilterVerdict*)verdict
+{
+    resumed[[NSValue valueWithNonretainedObject:flow]] = @([[verdict valueForKey:@"drop"] boolValue]);
+}
+@end
+
+//(connected) client, that captures delivered alerts, for the test to answer
+static NSDictionary* deliveredAlert = nil;
+static void (^alertReply)(NSDictionary*) = nil;
+
+@interface TestUserClient : XPCUserClient
+@end
+
+@implementation TestUserClient
+-(BOOL)isConnected { return YES; }
+-(void)rulesChanged { }
+-(BOOL)deliverAlert:(NSDictionary*)alert reply:(void (^)(NSDictionary*))reply
+{
+    deliveredAlert = alert;
+    alertReply = reply;
+    return YES;
 }
 @end
 
@@ -171,6 +199,7 @@ static NSInteger sessionRules(void)
 //fresh state: no rules, learning mode enabled, a 15 minute learning session for this process
 static void reset(NSDictionary* prefs)
 {
+    [resumed removeAllObjects];
     rules = [[TestRules alloc] init];
     preferences.preferences = [@{PREF_LEARNING_MODE:@YES} mutableCopy];
     [preferences.preferences addEntriesFromDictionary:prefs];
@@ -207,6 +236,36 @@ static NSUInteger ruleCount(void)
 static Rule* processRule(void)
 {
     return ruleFor(VALUE_ANY, VALUE_ANY);
+}
+
+//alert, then answer it (as the app would)
+static void alertAndAnswerFlow(TestFlow* flow, int action, int scope, NSInteger learnSeconds, void (^whileShown)(void))
+{
+    //connected client
+    XPCUserClient* client = alerts.xpcUserClient;
+    alerts.xpcUserClient = [[TestUserClient alloc] init];
+    deliveredAlert = nil;
+    alertReply = nil;
+    
+    //new connection: alert
+    FlowVerdict verdict = [provider processEvent:flow];
+    check((kFlowVerdictPause == verdict) && (nil != alertReply), @"  (alert shown, flow held)");
+    
+    //e.g. change modes while alert is shown
+    if(nil != whileShown) whileShown();
+    
+    //answer
+    // w/ what the app adds to the alert
+    NSMutableDictionary* response = [deliveredAlert mutableCopy];
+    response[KEY_TYPE] = @RULE_TYPE_USER;
+    response[KEY_ENDPOINT_ADDR] = flow.remoteHostname;
+    response[KEY_ACTION] = @(action);
+    response[KEY_SCOPE] = @(scope);
+    response[KEY_DURATION] = @(RuleDurationAlways);
+    response[KEY_LEARN_DURATION] = @(learnSeconds);
+    if(nil != alertReply) alertReply(response);
+    
+    alerts.xpcUserClient = client;
 }
 
 #pragma mark scenarios (passive mode x learning mode)
@@ -288,6 +347,7 @@ int main(int argc, const char* argv[])
         // note: NEProvider's init fails w/o the network extension entitlement
         //       so skip it, and set up what -[FilterDataProvider init] would
         provider = [TestProvider alloc];
+        resumed = [NSMutableDictionary dictionary];
         provider.cache = [[NSCache alloc] init];
         provider.grayList = [[GrayList alloc] init];
         provider.relatedFlows = [NSMutableDictionary dictionary];
@@ -332,6 +392,55 @@ int main(int argc, const char* argv[])
         verdict = [provider processEvent:flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_TCP)];
         check(kFlowVerdictBlock == verdict, @"block rule (program): connection is blocked while learning");
         check(1 == selfRules().count, @"block rule (program): no rule learned");
+
+        reset(nil);
+        TestFlow* tcp = flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_TCP);
+        TestFlow* udp = flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_UDP);
+        [provider processEvent:tcp];
+        [provider.learningSessions stop:selfKey()];
+        Process* process = [provider.cache objectForKey:selfToken()];
+        Rule* learned = ruleFor(@"example.com", @"443");
+        check([@"TCP" isEqualToString:[learned matchingProtocolName]], @"learned TCP rule displays TCP");
+        Rule* otherTransport = [[Rule alloc] init];
+        otherTransport.matchProtocol = YES;
+        otherTransport.protocol = @(IPPROTO_UDP);
+        check([@"UDP" isEqualToString:[otherTransport matchingProtocolName]], @"learned UDP rule displays UDP");
+        otherTransport.protocol = @132;
+        check([[otherTransport matchingProtocolName] containsString:@"132"], @"other transports display their number");
+        otherTransport.matchProtocol = NO;
+        check(nil == [otherTransport matchingProtocolName], @"unconstrained rules omit protocol metadata");
+        check(nil == [rules find:process flow:udp], @"learned TCP rule does not match UDP");
+        NSData* archive = [NSKeyedArchiver archivedDataWithRootObject:learned requiringSecureCoding:YES error:NULL];
+        Rule* decoded = [NSKeyedUnarchiver unarchivedObjectOfClass:Rule.class fromData:archive error:NULL];
+        NSDictionary* json = [NSJSONSerialization JSONObjectWithData:[[NSString stringWithFormat:@"{%@}", [learned toJSON]] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+        Rule* imported = [[Rule alloc] initFromJSON:json];
+        for(Rule* restored in @[decoded ?: (id)[NSNull null], imported ?: (id)[NSNull null]])
+        {
+            rules = [[TestRules alloc] init];
+            if([restored isKindOfClass:Rule.class]) [rules add:restored save:NO];
+            check(nil != [rules find:process flow:tcp], @"persisted TCP rule matches TCP");
+            check(nil == [rules find:process flow:udp], @"persisted TCP rule does not match UDP");
+        }
+
+        //importing (edited) rules: limited to a protocol, only if it's a valid one
+        // as otherwise rule would never match
+        NSMutableDictionary* edited = [json mutableCopy];
+        edited[KEY_PROTOCOL] = @"17";
+        edited[KEY_MATCH_PROTOCOL] = @"1";
+        imported = [[Rule alloc] initFromJSON:edited];
+        check((YES == imported.matchProtocol) && (IPPROTO_UDP == imported.protocol.intValue), @"import: protocol (and limit) can be strings");
+        for(id protocol in @[@0, @256, @"tcp", NSNull.null])
+        {
+            edited[KEY_PROTOCOL] = protocol;
+            check(nil == [[Rule alloc] initFromJSON:edited], [NSString stringWithFormat:@"import: limited to an invalid protocol (%@), so rejected", protocol]);
+        }
+        [edited removeObjectForKey:KEY_PROTOCOL];
+        check(nil == [[Rule alloc] initFromJSON:edited], @"import: limited, but w/o a protocol, so rejected");
+        edited[KEY_MATCH_PROTOCOL] = NSNull.null;
+        check(nil == [[Rule alloc] initFromJSON:edited], @"import: invalid limit, so rejected");
+        [edited removeObjectForKey:KEY_MATCH_PROTOCOL];
+        imported = [[Rule alloc] initFromJSON:edited];
+        check((nil != imported) && (YES != imported.matchProtocol), @"import: neither (e.g. from an older version), so for any protocol");
 
         //learning mode disabled (in preferences): session is ignored
         reset(@{PREF_LEARNING_MODE:@NO});
@@ -397,6 +506,54 @@ int main(int argc, const char* argv[])
             verdict = [provider processEvent:flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_TCP)];
             check((kFlowVerdictAllow == verdict) && (1 == ruleCount()) && (0 == sessionRules()), [NSString stringWithFormat:@"%@: saved allow rule allows, nothing added", modeNames[i]]);
         }
+
+        //a rule limited to one protocol, then a connection w/ another
+        // any rule created for it is limited too, as it'd otherwise (being last) override the first one
+        printf("\n  a (TCP) rule, then a UDP connection:\n");
+        NSArray* endpoints = @[@"example.com", @"*.com"];
+        for(NSString* endpoint in endpoints)
+        {
+            for(NSUInteger i = 1; i < modes.count; i++)
+            {
+                BOOL allows = (1 == i);
+                reset(modes[i]);
+                addProtocolRule(endpoint, @"443", allows ? RULE_STATE_BLOCK : RULE_STATE_ALLOW, IPPROTO_TCP);
+                selfRules().firstObject.isEndpointAddrRegex = [endpoint hasPrefix:@"*"] ? EndpointTypeGlob : EndpointTypeExact;
+                verdict = [provider processEvent:udp];
+                check((allows ? kFlowVerdictAllow : kFlowVerdictBlock) == verdict && (2 == ruleCount()), [NSString stringWithFormat:@"%@: UDP gets its own rule", modeNames[i]]);
+                verdict = [provider processEvent:tcp];
+                check((allows ? kFlowVerdictBlock : kFlowVerdictAllow) == verdict, [NSString stringWithFormat:@"%@: TCP rule (for %@) still applies", modeNames[i], endpoint]);
+            }
+        }
+        reset(modes[1]);
+        [provider processEvent:udp];
+        check((1 == ruleCount()) && (YES != ruleFor(@"example.com", @"443").matchProtocol), @"passive allow + rules, no TCP rule: rule is for any protocol");
+
+        for(NSNumber* action in @[@RULE_STATE_BLOCK, @RULE_STATE_ALLOW])
+        {
+            BOOL allows = (RULE_STATE_ALLOW == action.intValue);
+            NSString* name = [NSString stringWithFormat:@"UDP alert answered '%@' (this endpoint)", allows ? @"Allow" : @"Block"];
+            reset(nil);
+            [provider.learningSessions stop:selfKey()];
+            addProtocolRule(@"example.com", @"443", allows ? RULE_STATE_BLOCK : RULE_STATE_ALLOW, IPPROTO_TCP);
+            alertAndAnswerFlow(flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_UDP), action.intValue, ACTION_SCOPE_ENDPOINT, 0, nil);
+            verdict = [provider processEvent:udp];
+            check((allows ? kFlowVerdictAllow : kFlowVerdictBlock) == verdict && (2 == ruleCount()), [NSString stringWithFormat:@"%@: applies to UDP", name]);
+            verdict = [provider processEvent:tcp];
+            check((allows ? kFlowVerdictBlock : kFlowVerdictAllow) == verdict, [NSString stringWithFormat:@"%@: TCP rule still applies", name]);
+        }
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        alertAndAnswerFlow(flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_UDP), RULE_STATE_BLOCK, ACTION_SCOPE_ENDPOINT, 0, nil);
+        verdict = [provider processEvent:tcp];
+        check((kFlowVerdictBlock == verdict) && (1 == ruleCount()), @"UDP alert answered 'Block' (this endpoint), no TCP rule: applies to any protocol");
+
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        addProtocolRule(VALUE_ANY, VALUE_ANY, RULE_STATE_BLOCK, IPPROTO_TCP);
+        verdict = [provider processEvent:udp];
+        check((kFlowVerdictAllow == verdict) && (2 == ruleCount()), @"no client: UDP is allowed (w/ process rule)");
+        check(kFlowVerdictBlock == [provider processEvent:tcp], @"no client: TCP rule still applies");
 
         //other programs aren't learned
         reset(nil);
