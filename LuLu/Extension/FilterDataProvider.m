@@ -1107,6 +1107,8 @@ bail:
     //(process) key
     // captured, as a failed delivery has no (user) response to pull it from
     NSString* key = alert[KEY_KEY];
+    NSString* path = alert[KEY_PATH];
+    BOOL deleted = [alert[KEY_PROCESS_DELETED] boolValue];
 
     //save as shown
     // needed so related (same process!) alerts aren't delivered as well
@@ -1139,9 +1141,28 @@ bail:
         // note, this msg persists in log
         os_log(logHandle, "(user) response: \"%@\" for %{public}@, that was trying to connect to %{public}@:%{public}@", (RULE_STATE_BLOCK == [alert[KEY_ACTION] unsignedIntValue]) ? @"block" : @"allow", alert[KEY_PATH], alert[KEY_ENDPOINT_ADDR], alert[KEY_ENDPOINT_PORT]);
 
-        //'once'? no rule created
+        //user asked to learn this process's new endpoints?
+        // start session, and create no (user) rule: all held flows (incl. this one) are then
+        //  handled (allowed & a passive rule created for each endpoint) by the session, when processed below
+        // note: if learning is no longer allowed (e.g. passive mode was turned on while the alert was shown)
+        //       it's handled as 'once', so no (broad) rule is created from the alert's (unused) rule options
+        BOOL learnRequested = ( (RULE_STATE_BLOCK != [alert[KEY_ACTION] unsignedIntValue]) &&
+                                ([alert[KEY_LEARN_DURATION] integerValue] > 0) );
+        BOOL learn = NO;
+        @synchronized(strongSelf)
+        {
+            learn = (learnRequested && !deleted &&
+                     [strongSelf isLearningAllowed]);
+            if(learn)
+            {
+                os_log(logHandle, "starting learning mode for %{public}@ (%ld seconds)", path, (long)[alert[KEY_LEARN_DURATION] integerValue]);
+                [strongSelf.learningSessions start:key path:path duration:[alert[KEY_LEARN_DURATION] integerValue]];
+            }
+        }
+
+        //'once' (or learning that's no longer allowed)? no rule created
         // apply the user's verdict to just this (alerted) flow; the next flow will re-prompt
-        if(RuleDurationOnce == [alert[KEY_DURATION] intValue])
+        if(!learn && (learnRequested || RuleDurationOnce == [alert[KEY_DURATION] intValue]))
         {
             //dbg msg
             os_log_debug(logHandle, "'once' response, so just handling here ...no rule will be created");
@@ -1160,7 +1181,7 @@ bail:
             }
         }
         //otherwise create a rule (from user's response)
-        else
+        else if(!learn)
         {
             //init rule
             rule = [[Rule alloc] init:alert];

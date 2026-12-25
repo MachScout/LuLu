@@ -380,6 +380,10 @@ typedef NS_ENUM(NSInteger, SelfDefenseStatus)
 #define KEY_DURATION @"duration"
 #define KEY_DURATION_EXPIRATION @"expiration"
 
+//per-app learning mode duration (seconds), set in alert reply (via XPC)
+// note: any positive value is accepted (the app offers 15m, 30m, 1h); 0 means don't learn
+#define KEY_LEARN_DURATION @"learnDuration"
+
 //per-app learning mode session info
 #define KEY_LEARN_KEY @"key"
 #define KEY_LEARN_PATH @"path"
