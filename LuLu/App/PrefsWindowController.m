@@ -66,6 +66,10 @@ extern XPCDaemonClient* xpcDaemonClient;
 //'update mode' button
 #define BUTTON_NO_UPDATE_MODE 12
 
+//'learning mode' button (and its title)
+#define BUTTON_LEARNING_MODE 13
+#define LABEL_LEARNING_MODE 14
+
 //'passive mode' actions
 #define BUTTON_PASSIVE_MODE_ACTION_ALLOW 0
 #define BUTTON_PASSIVE_MODE_ACTION_BLOCK 1
@@ -201,6 +205,9 @@ extern XPCDaemonClient* xpcDaemonClient;
             
             //set 'passive mode' rules
             [self.passiveModeRules selectItemAtIndex: [self.preferences[PREF_PASSIVE_MODE_RULES] integerValue]];
+            
+            //set 'learning mode' button state
+            [self updateLearningMode];
             
             //set 'block mode' button state
             ((NSButton*)[view viewWithTag:BUTTON_BLOCK_MODE]).state = [self.preferences[PREF_BLOCK_MODE] boolValue];
@@ -554,6 +561,11 @@ bail:
             
             break;
             
+        //learning mode
+        case BUTTON_LEARNING_MODE:
+            updatedPreferences[PREF_LEARNING_MODE] = state;
+            break;
+            
         //block mode
         case BUTTON_BLOCK_MODE:
             updatedPreferences[PREF_BLOCK_MODE] = state;
@@ -606,11 +618,40 @@ bail:
         //send XPC msg to daemon to update prefs
         // returns (all/latest) prefs, which is what we want
         self.preferences = [xpcDaemonClient updatePreferences:updatedPreferences];
-
+        
         //call back into app to process
         // e.g. show/hide status bar icon, etc.
         [((AppDelegate*)[[NSApplication sharedApplication] delegate]) preferencesChanged:self.preferences];
     }
+    
+    //passive mode might have changed
+    // (also in "add profile" mode)
+    [self updateLearningMode];
+    
+    return;
+}
+
+//set state of 'learning mode'
+// it's unavailable while (global) passive mode is on: grayed out and unchecked
+// note: its preference is left as is, so it's checked again once passive mode is off
+-(void)updateLearningMode
+{
+    //preferences
+    // in "add profile" mode, the new profile's
+    NSDictionary* preferences = (YES == self.addProfileSheet.isVisible) ? self.profilePreferences : self.preferences;
+    
+    //passive mode?
+    BOOL passive = [preferences[PREF_PASSIVE_MODE] boolValue];
+    
+    //button
+    NSButton* button = [self.modesView viewWithTag:BUTTON_LEARNING_MODE];
+    
+    //set state / enable
+    button.state = (!passive && [preferences[PREF_LEARNING_MODE] boolValue]);
+    button.enabled = !passive;
+    
+    //dim title too
+    ((NSTextField*)[self.modesView viewWithTag:LABEL_LEARNING_MODE]).textColor = passive ? NSColor.disabledControlTextColor : NSColor.labelColor;
     
     return;
 }
@@ -1147,6 +1188,10 @@ bail:
                 }
         }
     }
+    
+    //(re)set 'learning mode', from the new profile's preferences
+    // as it might be disabled from current preferences (passive mode)
+    if(self.currentProfileSubview == self.modesView) [self updateLearningMode];
     
     //update view's fame
     NSRect bounds = self.addProfileSheet.contentView.bounds;

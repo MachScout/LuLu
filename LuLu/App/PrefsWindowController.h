@@ -175,4 +175,7 @@ enum profileViews
 //reload UI
 -(void)reload;
 
+//set state of 'learning mode' (unavailable in passive mode)
+-(void)updateLearningMode;
+
 @end
