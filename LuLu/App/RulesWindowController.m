@@ -1367,6 +1367,8 @@ bail:
     //default contents
     // address: port
     contents = [NSMutableString stringWithFormat:@"%@:%@", address, port];
+    NSString* protocolName = [rule matchingProtocolName];
+    if(nil != protocolName) [contents insertString:[NSString stringWithFormat:@"(%@) ", protocolName] atIndex:0];
     
     //in "recents" view, add creation timestamp
     if(RULE_TYPE_RECENT == self.selectedRuleView)

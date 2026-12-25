@@ -38,7 +38,10 @@ extern os_log_t logHandle;
     if(nil != self.rule)
     {
         //set title
-        self.window.title = @"Edit Existing Rule";
+        NSString* protocolName = [self.rule matchingProtocolName];
+        self.window.title = (nil == protocolName)
+            ? NSLocalizedString(@"Edit Existing Rule", @"Edit Existing Rule")
+            : [NSString stringWithFormat:NSLocalizedString(@"Edit Existing Rule (%@)", @"Edit rule with transport protocol"), protocolName];
         
         //path
         self.path.stringValue = self.rule.path;
@@ -409,12 +412,18 @@ bail:
     action = (self.blockButton.state == NSControlStateValueOn) ? @RULE_STATE_BLOCK : @RULE_STATE_ALLOW;
     
     //save all info
-    self.info = @{KEY_PATH:path,
+    NSMutableDictionary* info = [@{KEY_PATH:path,
                   KEY_ENDPOINT_ADDR:endpointAddr,
                   KEY_ENDPOINT_ADDR_IS_REGEX:endpointAddrRegex,
                   KEY_ENDPOINT_PORT:endpointPort,
                   KEY_TYPE:@RULE_TYPE_USER,
-                  KEY_ACTION:action};
+                  KEY_ACTION:action} mutableCopy];
+    if(self.rule.matchProtocol)
+    {
+        info[KEY_MATCH_PROTOCOL] = @YES;
+        info[KEY_PROTOCOL] = self.rule.protocol;
+    }
+    self.info = info;
     
     //ok happy
     response = NSModalResponseOK;

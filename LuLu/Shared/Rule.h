@@ -119,6 +119,9 @@
 //is rule temp?
 -(BOOL)isTemporary;
 
+//display name for the transport constraint, or nil if any protocol matches
+-(NSString*)matchingProtocolName;
+
 //is rule user (created)
 -(BOOL)isUserCreated;
 

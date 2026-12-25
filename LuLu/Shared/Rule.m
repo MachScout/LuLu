@@ -12,6 +12,7 @@
 #import "utilities.h"
 
 #import <objc/runtime.h>
+#import <netinet/in.h>
 
 /* GLOBALS */
 
@@ -236,6 +237,18 @@ EndpointType endpointTypeForAddress(NSString* address)
 -(BOOL)isTemporary
 {
     return (nil != self.pid);
+}
+
+-(NSString*)matchingProtocolName
+{
+    if(!self.matchProtocol) return nil;
+
+    switch(self.protocol.intValue)
+    {
+        case IPPROTO_TCP: return @"TCP";
+        case IPPROTO_UDP: return @"UDP";
+        default: return [NSString stringWithFormat:NSLocalizedString(@"IP protocol %d", @"IP protocol number"), self.protocol.intValue];
+    }
 }
 
 //is rule user (created)?
