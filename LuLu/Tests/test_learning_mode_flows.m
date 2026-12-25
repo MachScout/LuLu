@@ -7,6 +7,7 @@
 //  then checks the verdict, and which rules were created
 //
 //  nothing touches disk: rules & preferences are subclassed to not load or save
+//   except for (empty, temporary) profile directories, as switching to a profile checks that it exists
 //  by default no client is connected, so flows that would alert are instead handled as 'no client' (allow, w/ process rule)
 //  except for the alert tests, which connect a (fake) client that captures the alert, and answer it as the app would
 //
@@ -24,6 +25,7 @@
 #import "Process.h"
 #import "GrayList.h"
 #import "LearningSessions.h"
+#import "XPCDaemon.h"
 #import "XPCUserClient.h"
 
 //log handle
@@ -48,11 +50,27 @@ typedef NS_ENUM(NSInteger, FlowVerdict) {
 
 //rules that are never loaded or saved
 @interface TestRules : Rules
+//called on each save
+@property(nonatomic, copy) void (^onSave)(void);
+//called (once) after the next lookup of a rule, e.g. to add one while a flow is being handled
+@property(nonatomic, copy) void (^afterFind)(void);
 @end
 
 @implementation TestRules
 -(BOOL)load { return YES; }
--(BOOL)save { return YES; }
+-(BOOL)save
+{
+    if(nil != self.onSave) self.onSave();
+    return YES;
+}
+-(Rule*)find:(Process*)process flow:(NEFilterSocketFlow*)flow
+{
+    Rule* rule = [super find:process flow:flow];
+    void (^afterFind)(void) = self.afterFind;
+    self.afterFind = nil;
+    if(nil != afterFind) afterFind();
+    return rule;
+}
 @end
 
 //current profile (path), nil for default
@@ -60,17 +78,36 @@ static NSString* currentProfilePath = nil;
 
 //preferences that are never loaded or saved
 @interface TestPreferences : Preferences
+//what 'load' finds, e.g. on a profile change
+@property(nonatomic, retain) NSDictionary* saved;
+//called on each update
+@property(nonatomic, copy) void (^onUpdate)(void);
 @end
 
 @implementation TestPreferences
 -(NSString*)getCurrentProfile { return currentProfilePath; }
 -(void)setCurrentProfile:(NSString*)profilePath { currentProfilePath = profilePath; }
--(BOOL)load { self.preferences = [NSMutableDictionary dictionary]; return YES; }
+-(BOOL)load { self.preferences = [(self.saved ?: @{}) mutableCopy]; return YES; }
 -(BOOL)save { return YES; }
 -(BOOL)update:(NSDictionary*)updates replace:(BOOL)replace
 {
+    if(nil != self.onUpdate) self.onUpdate();
     if(YES == replace) self.preferences = [NSMutableDictionary dictionary];
     [self.preferences addEntriesFromDictionary:updates];
+    return YES;
+}
+@end
+
+//profiles that are never written (adding one just succeeds)
+@interface TestProfiles : Profiles
+@end
+
+@implementation TestProfiles
+-(BOOL)add:(NSString*)name preferences:(NSDictionary*)newPreferences { return YES; }
+//deleting the current profile switches to the default one
+-(BOOL)delete:(NSString*)name
+{
+    if(YES == [currentProfilePath.lastPathComponent isEqualToString:name]) currentProfilePath = nil;
     return YES;
 }
 @end
@@ -238,6 +275,12 @@ static Rule* processRule(void)
     return ruleFor(VALUE_ANY, VALUE_ANY);
 }
 
+//update preferences, as the app does (via XPC)
+static void xpcUpdate(NSDictionary* updates)
+{
+    [[[XPCDaemon alloc] init] updatePreferences:updates reply:^(NSDictionary* prefs) { }];
+}
+
 //alert, then answer it (as the app would)
 static void alertAndAnswerFlow(TestFlow* flow, int action, int scope, NSInteger learnSeconds, void (^whileShown)(void))
 {
@@ -266,6 +309,14 @@ static void alertAndAnswerFlow(TestFlow* flow, int action, int scope, NSInteger 
     if(nil != alertReply) alertReply(response);
     
     alerts.xpcUserClient = client;
+}
+
+//sessions, as the app gets them (via XPC)
+static NSArray* xpcSessions(void)
+{
+    __block NSArray* sessions = nil;
+    [[[XPCDaemon alloc] init] getLearningSessions:^(NSArray* reply) { sessions = reply; }];
+    return sessions;
 }
 
 #pragma mark scenarios (passive mode x learning mode)
@@ -343,6 +394,7 @@ int main(int argc, const char* argv[])
         preferences = [[TestPreferences alloc] init];
         alerts = [[Alerts alloc] init];
         rules = [[TestRules alloc] init];
+        profiles = [[TestProfiles alloc] init];
         //provider
         // note: NEProvider's init fails w/o the network extension entitlement
         //       so skip it, and set up what -[FilterDataProvider init] would
@@ -507,6 +559,38 @@ int main(int argc, const char* argv[])
             check((kFlowVerdictAllow == verdict) && (1 == ruleCount()) && (0 == sessionRules()), [NSString stringWithFormat:@"%@: saved allow rule allows, nothing added", modeNames[i]]);
         }
 
+        //rules changed (by user), during a session
+        // a learned rule that's gone isn't created again, and any new rule applies right away
+        printf("\n  changing rules during a session:\n");
+        reset(nil);
+        [provider processEvent:tcp];
+        [rules delete:selfKey() rule:ruleFor(@"example.com", @"443").uuid];
+        verdict = [provider processEvent:tcp];
+        check((kFlowVerdictAllow == verdict) && (0 == ruleCount()), @"learned rule deleted: connection is still allowed, but its rule isn't created again");
+        [provider processEvent:udp];
+        check(IPPROTO_UDP == ruleFor(@"example.com", @"443").protocol.intValue, @"learned rule deleted: other protocol is still learned");
+        [rules delete:selfKey() rule:ruleFor(@"example.com", @"443").uuid];
+        addRule(@"example.com", @"443", RULE_STATE_BLOCK);
+        verdict = [provider processEvent:tcp];
+        check((kFlowVerdictBlock == verdict) && (1 == ruleCount()), @"learned rule deleted, then block rule added (as when edited): connection is blocked");
+
+        reset(nil);
+        [provider processEvent:tcp];
+        [rules toggleRule:selfKey() rule:ruleFor(@"example.com", @"443").uuid state:@RULE_TOGGLE_STATE_DISABLE];
+        verdict = [provider processEvent:tcp];
+        check((kFlowVerdictAllow == verdict) && (1 == ruleCount()), @"learned rule disabled: connection is still allowed, but no other rule is created");
+
+        [provider.learningSessions stop:selfKey()];
+        [provider.learningSessions start:selfKey() path:@"" duration:15*60];
+        [provider processEvent:tcp];
+        check(2 == ruleCount(), @"learned rule disabled: a new session learns the connection again");
+
+        reset(nil);
+        ((TestRules*)rules).afterFind = ^{ addRule(@"example.com", @"443", RULE_STATE_BLOCK); };
+        verdict = [provider processEvent:tcp];
+        check(kFlowVerdictBlock == verdict, @"block rule added while connection is being handled: connection is blocked");
+        check((1 == ruleCount()) && (0 == sessionRules()), @"block rule added while connection is being handled: nothing learned");
+
         //a rule limited to one protocol, then a connection w/ another
         // any rule created for it is limited too, as it'd otherwise (being last) override the first one
         printf("\n  a (TCP) rule, then a UDP connection:\n");
@@ -555,12 +639,134 @@ int main(int argc, const char* argv[])
         check((kFlowVerdictAllow == verdict) && (2 == ruleCount()), @"no client: UDP is allowed (w/ process rule)");
         check(kFlowVerdictBlock == [provider processEvent:tcp], @"no client: TCP rule still applies");
 
+        //switching passive mode on & off, during a session
+        printf("\n  switching modes during a session (via XPC, as the app does):\n");
+        reset(nil);
+        xpcUpdate(@{PREF_PASSIVE_MODE:@YES, PREF_PASSIVE_MODE_ACTION:@PREF_PASSIVE_MODE_BLOCK});
+        check(-1 == sessionRules(), @"passive mode turned on: sessions ended");
+        xpcUpdate(@{PREF_PASSIVE_MODE:@NO});
+        [provider processEvent:flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_TCP)];
+        check(nil == ruleFor(@"example.com", @"443"), @"passive mode turned off again: nothing learned (session was ended)");
+        reset(nil);
+        xpcUpdate(@{PREF_LEARNING_MODE:@NO});
+        check(-1 == sessionRules(), @"learning mode turned off: sessions ended");
+        xpcUpdate(@{PREF_LEARNING_MODE:@YES});
+        [provider processEvent:flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_TCP)];
+        check(nil == ruleFor(@"example.com", @"443"), @"learning mode turned back on: nothing learned (session was ended)");
+        reset(nil);
+        xpcUpdate(@{PREF_ALLOW_DNS:@YES});
+        check(0 == sessionRules(), @"other preference changed: session kept");
+        reset(nil);
+        [[[XPCDaemon alloc] init] addProfile:@"Work" preferences:@{PREF_LEARNING_MODE:@YES} reply:^(BOOL added) { }];
+        check(-1 == sessionRules(), @"profile added (becomes current): sessions ended");
+        reset(nil);
+        currentProfilePath = @"/Library/Objective-See/LuLu/Profiles/Work";
+        [[[XPCDaemon alloc] init] deleteProfile:@"Home" reply:^(BOOL deleted) { }];
+        check(0 == sessionRules(), @"other (not current) profile deleted: session kept");
+        [[[XPCDaemon alloc] init] deleteProfile:@"Work" reply:^(BOOL deleted) { }];
+        check(-1 == sessionRules(), @"current profile deleted (back to default): sessions ended");
+        currentProfilePath = nil;
+        reset(nil);
+        [[[XPCDaemon alloc] init] deleteProfile:@"Home" reply:^(BOOL deleted) { }];
+        check(0 == sessionRules(), @"profile deleted while on default: session kept");
+
+        //(re)selecting the current profile keeps sessions, switching to another ends them
+        // note: only checks that profile's directory exists, so (empty) temporary ones are used
+        NSString* profilesDirectory = profiles.directory;
+        profiles.directory = [[NSTemporaryDirectory() stringByResolvingSymlinksInPath] stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        for(NSString* name in @[@"Work", @"Home"])
+        {
+            [NSFileManager.defaultManager createDirectoryAtPath:[profiles.directory stringByAppendingPathComponent:name] withIntermediateDirectories:YES attributes:nil error:NULL];
+        }
+        NSArray* switches = @[@[@"", @YES, @"default profile selected again: session kept"],
+                              @[@"Work", @NO, @"other profile selected: sessions ended"],
+                              @[@"Work", @YES, @"same profile selected again: session kept"],
+                              @[@"Home", @NO, @"yet another profile selected: sessions ended"],
+                              @[@"", @NO, @"default profile selected: sessions ended"]];
+        ((TestPreferences*)preferences).saved = @{PREF_LEARNING_MODE:@YES};
+        for(NSArray* info in switches)
+        {
+            __block BOOL wasSet = NO;
+            NSUInteger generation = provider.learningProfileGeneration;
+            BOOL kept = [info[1] boolValue];
+            reset(nil);
+            [[[XPCDaemon alloc] init] setProfile:([info[0] length] ? info[0] : nil) reply:^(BOOL result) { wasSet = result; }];
+            check(wasSet && ((kept ? 0 : -1) == sessionRules()) && (kept == (generation == provider.learningProfileGeneration)), info[2]);
+        }
+        ((TestPreferences*)preferences).saved = @{PREF_LEARNING_MODE:@NO};
+        reset(nil);
+        [[[XPCDaemon alloc] init] setProfile:nil reply:^(BOOL result) { }];
+        check(-1 == sessionRules(), @"same profile selected again, but learning mode is off (in its file): sessions ended");
+        ((TestPreferences*)preferences).saved = nil;
+        [NSFileManager.defaultManager removeItemAtPath:profiles.directory error:NULL];
+        profiles.directory = profilesDirectory;
+
+        // A profile change must wait for an in-flight learning save.
+        reset(nil);
+        dispatch_semaphore_t saving = dispatch_semaphore_create(0);
+        dispatch_semaphore_t finishSave = dispatch_semaphore_create(0);
+        dispatch_semaphore_t switching = dispatch_semaphore_create(0);
+        dispatch_semaphore_t switched = dispatch_semaphore_create(0);
+        dispatch_group_t work = dispatch_group_create();
+        ((TestRules*)rules).onSave = ^{
+            dispatch_semaphore_signal(saving);
+            dispatch_semaphore_wait(finishSave, DISPATCH_TIME_FOREVER);
+        };
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+        dispatch_group_async(work, queue, ^{
+            [provider processEvent:tcp];
+            [provider saveLearnedRules];
+        });
+        check(0 == dispatch_semaphore_wait(saving, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)),
+              @"learning save entered before profile change");
+        dispatch_group_async(work, queue, ^{
+            dispatch_semaphore_signal(switching);
+            [[[XPCDaemon alloc] init] addProfile:@"Work" preferences:@{PREF_LEARNING_MODE:@YES} reply:^(BOOL added) {
+                dispatch_semaphore_signal(switched);
+            }];
+        });
+        dispatch_semaphore_wait(switching, DISPATCH_TIME_FOREVER);
+        check(0 != dispatch_semaphore_wait(switched, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)),
+              @"profile transition waits for the old profile's learning save");
+        dispatch_semaphore_signal(finishSave);
+        dispatch_group_wait(work, DISPATCH_TIME_FOREVER);
+        check(-1 == sessionRules(), @"profile transition ends the session after the save");
+
+        //(slow) preference update, e.g. as it downloads a list
+        // a learning program's connection isn't held up meanwhile ...as then all others would be too
+        reset(nil);
+        __block BOOL handled = NO;
+        ((TestPreferences*)preferences).onUpdate = ^{
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            dispatch_async(queue, ^{
+                [provider processEvent:tcp];
+                dispatch_semaphore_signal(done);
+            });
+            handled = (0 == dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+        };
+        xpcUpdate(@{PREF_USE_BLOCK_LIST:@YES});
+        ((TestPreferences*)preferences).onUpdate = nil;
+        check((YES == handled) && (1 == sessionRules()), @"preferences are being updated: connection is learned, w/o waiting for that");
+
         //other programs aren't learned
         reset(nil);
         [provider.learningSessions stop:selfKey()];
         [provider.learningSessions start:@"some.other.program" path:@"/Applications/Other.app" duration:15*60];
         [provider processEvent:flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_TCP)];
         check(nil == ruleFor(@"example.com", @"443"), @"another program's session: this program isn't learned");
+
+        //what the app sees (via XPC)
+        printf("\n  sessions, as the app sees them:\n");
+        reset(nil);
+        check(1 == xpcSessions().count, @"learning mode on: session listed");
+        preferences.preferences[PREF_PASSIVE_MODE] = @YES;
+        check(0 == xpcSessions().count, @"passive mode on: no sessions listed");
+        preferences.preferences[PREF_PASSIVE_MODE] = @NO;
+        preferences.preferences[PREF_LEARNING_MODE] = @NO;
+        check(0 == xpcSessions().count, @"learning mode off: no sessions listed");
+        preferences.preferences[PREF_LEARNING_MODE] = @YES;
+        [[[XPCDaemon alloc] init] stopLearning:selfKey()];
+        check(0 == xpcSessions().count, @"stopped (via XPC): no sessions listed");
 
         printf("\n%s (%d failure(s))\n", (0 == failures) ? "✅ all passed" : "❌ failed", failures);
     }
