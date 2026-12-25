@@ -558,4 +558,34 @@ bail:
     return;
 }
 
+//get (per-app) learning mode sessions
+-(void)getLearningSessions:(void (^)(NSArray*))reply
+{
+    //dbg msg
+    os_log_debug(logHandle, "XPC request: '%s'", __PRETTY_FUNCTION__);
+
+    //not allowed? none
+    if(YES != [provider isLearningAllowed])
+    {
+        reply(@[]);
+        return;
+    }
+
+    reply([provider.learningSessions sessions]);
+    return;
+}
+
+//stop (per-app) learning mode for an item
+-(void)stopLearning:(NSString*)key
+{
+    //dbg msg
+    os_log(logHandle, "XPC request: '%s' with key: %{public}@", __PRETTY_FUNCTION__, key);
+
+    @synchronized(provider)
+    {
+        [provider.learningSessions stop:key];
+    }
+    return;
+}
+
 @end

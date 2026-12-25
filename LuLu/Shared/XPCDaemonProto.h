@@ -61,4 +61,11 @@
 // if enabled but not (yet) active, (re)tries to start it first, e.g. as full disk access may now be granted
 -(void)selfDefenseStatus:(void (^)(NSInteger))reply;
 
+//get (per-app) learning mode sessions
+// array of dictionaries (KEY_LEARN_*), soonest to end first
+-(void)getLearningSessions:(void (^)(NSArray*))reply;
+
+//stop (per-app) learning mode for an item (process key)
+-(void)stopLearning:(NSString*)key;
+
 @end

@@ -75,4 +75,11 @@
 //get self-defense status (a 'SelfDefenseStatus')
 -(NSInteger)selfDefenseStatus;
 
+//get (per-app) learning mode sessions
+// note: async, reply is on the main queue (as it's polled by UI)
+-(void)getLearningSessions:(void (^)(NSArray* sessions))reply;
+
+//stop (per-app) learning mode for an item
+-(void)stopLearning:(NSString*)key;
+
 @end

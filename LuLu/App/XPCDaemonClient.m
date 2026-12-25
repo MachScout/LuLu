@@ -640,4 +640,72 @@ extern NSMutableDictionary* alerts;
     return status;
 }
 
+//get (per-app) learning mode sessions
+// note: async (as it's polled by UI), w/ reply on main queue
+//       on error there are no sessions (they end w/ the extension), and as it'll be polled again, user isn't told
+-(void)getLearningSessions:(void (^)(NSArray* sessions))reply
+{
+    //connection
+    NSXPCConnection* connection = self.daemon;
+
+    //dbg msg
+    os_log_debug(logHandle, "invoking daemon XPC method, '%s'", __PRETTY_FUNCTION__);
+
+    //connection is being (re)created (by another thread)?
+    // can't be used yet, so just wait for next poll
+    if(nil == connection.remoteObjectInterface)
+    {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            reply(@[]);
+        });
+        return;
+    }
+
+    //make XPC request
+    [[connection remoteObjectProxyWithErrorHandler:^(NSError* proxyError)
+    {
+        //err msg
+        os_log_error(logHandle, "ERROR: failed to get learning sessions (error: %{public}@)", proxyError);
+
+        //connection is dead, and still in use (in a bit)?
+        // (re)connect, as otherwise this poll would've disconnected us from the extension
+        // note: not right away, as others that failed w/ it (e.g. the check in, after the extension exited) do the same
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+
+            if( (NSXPCConnectionInvalid == proxyError.code) &&
+                (connection == self.daemon) )
+            {
+                [self reconnect];
+            }
+
+            //no sessions
+            reply(@[]);
+        });
+
+    }] getLearningSessions:^(NSArray* sessionsFromDaemon)
+    {
+        //reply (on main queue)
+        dispatch_async(dispatch_get_main_queue(), ^{
+            reply(sessionsFromDaemon ?: @[]);
+        });
+    }];
+}
+
+//stop (per-app) learning mode for an item
+-(void)stopLearning:(NSString*)key
+{
+    //dbg msg
+    os_log_debug(logHandle, "invoking daemon XPC method, '%s' with key: %{public}@", __PRETTY_FUNCTION__, key);
+
+    //make XPC request
+    [[self.daemon synchronousRemoteObjectProxyWithErrorHandler:^(NSError* proxyError)
+    {
+        //handle error
+        [self handleXPCError:proxyError method:__PRETTY_FUNCTION__];
+
+    }] stopLearning:key];
+
+    return;
+}
+
 @end
