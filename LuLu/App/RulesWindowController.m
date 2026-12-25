@@ -11,6 +11,7 @@
 #import "RuleRow.h"
 #import "utilities.h"
 #import "AppDelegate.h"
+#import "LearningWindowController.h"
 #import "XPCDaemonClient.h"
 #import "RulesWindowController.h"
 #import "AddRuleWindowController.h"
@@ -100,6 +101,10 @@ extern XPCDaemonClient* xpcDaemonClient;
 
     //then load rules
     [self loadRules:YES select:@0];
+
+    //(per-app) learning mode: periodically refresh status (time left)
+    [self.learningTimer invalidate];
+    self.learningTimer = [NSTimer scheduledTimerWithTimeInterval:15 target:self selector:@selector(refreshLearning) userInfo:nil repeats:YES];
 
     return;
 }
@@ -266,6 +271,12 @@ extern XPCDaemonClient* xpcDaemonClient;
             
             //set subtitle
             [self setSubTitle];
+
+            //(per-app) learning mode sessions
+            // e.g. rule counts change w/ (learned) rules
+            // note: async, (visible) items are updated once they arrive
+            //       requested last, so not at the same time (on another thread) as the rules
+            [self refreshLearning];
         });
 
     });
@@ -1263,8 +1274,8 @@ bail:
         processCell.imageView.image = getIconForProcess(rule.path);
 
         //main text
-        // item's name
-        processCell.textField.stringValue = rule.name;
+        // item's name (+ learning mode status)
+        [self setProcessName:processCell rule:rule];
         
         //format/set details
         ((NSTextField*)[processCell viewWithTag:TABLE_ROW_SUB_TEXT]).stringValue = [self formatItemDetails:rule];
@@ -1445,6 +1456,15 @@ bail:
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Rule Menu"];
     menu.autoenablesItems = NO;
     
+    //(per-app) learning mode? allow to stop it
+    // note: tied to its session (not row), as (learned) rules might change the rows while the menu is open
+    if(isGroup && nil != self.learningSessions[rule.key]) {
+        NSMenuItem* stopItem = [self createMenuItemWithTitle:NSLocalizedString(@"Stop Learning", @"Stop Learning") action:@selector(stopLearning:) row:row];
+        stopItem.representedObject = rule.key;
+        [menu addItem:stopItem];
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
+    
     //start with edit
     // but only for rules (not group)
     if(!isGroup) {
@@ -1501,6 +1521,71 @@ bail:
     item.target = self;
     item.representedObject = @(row);
     return item;
+}
+
+//(per-app) learning mode: set item's name, w/ status if learning
+// e.g. "Fieldnote   Learning · 12 min left · 3 rules"
+-(void)setProcessName:(NSTableCellView*)cell rule:(Rule*)rule
+{
+    //session
+    NSDictionary* session = self.learningSessions[rule.key];
+    
+    //not learning
+    if(nil == session)
+    {
+        cell.textField.stringValue = rule.name;
+        return;
+    }
+    
+    //name + status
+    NSMutableAttributedString* name = [[NSMutableAttributedString alloc] initWithString:rule.name attributes:@{NSFontAttributeName:cell.textField.font}];
+    [name appendAttributedString:[[NSAttributedString alloc] initWithString:[@"   " stringByAppendingString:[LearningWindowController statusForSession:session]] attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:11], NSForegroundColorAttributeName:NSColor.controlAccentColor}]];
+    cell.textField.attributedStringValue = name;
+    
+    return;
+}
+
+//(per-app) learning mode: (async) get sessions, then refresh status of (visible) items
+-(void)refreshLearning
+{
+    [xpcDaemonClient getLearningSessions:^(NSArray* sessions)
+    {
+        //save (keyed by item)
+        NSMutableDictionary* sessionsByKey = [NSMutableDictionary dictionary];
+        for(NSDictionary* session in sessions)
+        {
+            sessionsByKey[session[KEY_LEARN_KEY]] = session;
+        }
+        self.learningSessions = sessionsByKey;
+        
+        //update
+        [self updateLearningItems];
+    }];
+}
+
+//(per-app) learning mode: set status of (visible) items
+-(void)updateLearningItems
+{
+    //update visible items
+    NSRange rows = [self.outlineView rowsInRect:self.outlineView.visibleRect];
+    for(NSInteger row = rows.location; row < (NSInteger)NSMaxRange(rows); row++)
+    {
+        id item = [self.outlineView itemAtRow:row];
+        if(YES != [item isKindOfClass:[NSArray class]]) continue;
+        
+        Rule* rule = [item firstObject];
+        if(YES == rule.isGlobal.boolValue || YES == rule.isDirectory.boolValue) continue;
+        
+        NSTableCellView* cell = [self.outlineView viewAtColumn:0 row:row makeIfNecessary:NO];
+        if(nil != cell) [self setProcessName:cell rule:rule];
+    }
+}
+
+//(per-app) learning mode: stop (via rule menu)
+-(void)stopLearning:(NSMenuItem*)sender
+{
+    [xpcDaemonClient stopLearning:sender.representedObject];
+    [self refreshLearning];
 }
 
 //edit rule
@@ -1741,6 +1826,10 @@ bail:
 // set activation policy
 -(void)windowWillClose:(NSNotification *)notification
 {
+    //stop (per-app) learning mode refresh
+    [self.learningTimer invalidate];
+    self.learningTimer = nil;
+    
     //cleanup any expired/temp rules
     [xpcDaemonClient cleanupRules:NO];
     

@@ -100,6 +100,12 @@
 //flag
 @property BOOL isAscending;
 
+//(per-app) learning mode sessions (item key -> session)
+@property(nonatomic, retain)NSDictionary* learningSessions;
+
+//(per-app) learning mode: timer to refresh status (time left)
+@property(nonatomic, retain)NSTimer* learningTimer;
+
 /* METHODS */
 
 //configure (UI)
