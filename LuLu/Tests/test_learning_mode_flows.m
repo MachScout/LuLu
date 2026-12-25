@@ -136,6 +136,7 @@ static BOOL saveAndNotify = NO;
 
 //(connected) client, that captures delivered alerts, for the test to answer
 static NSDictionary* deliveredAlert = nil;
+static NSUInteger deliveredAlertCount = 0;
 static void (^alertReply)(NSDictionary*) = nil;
 
 @interface TestUserClient : XPCUserClient
@@ -146,6 +147,7 @@ static void (^alertReply)(NSDictionary*) = nil;
 -(void)rulesChanged { }
 -(BOOL)deliverAlert:(NSDictionary*)alert reply:(void (^)(NSDictionary*))reply
 {
+    deliveredAlertCount++;
     deliveredAlert = alert;
     alertReply = reply;
     return YES;
@@ -281,6 +283,12 @@ static void xpcUpdate(NSDictionary* updates)
     [[[XPCDaemon alloc] init] updatePreferences:updates reply:^(NSDictionary* prefs) { }];
 }
 
+//how a flow was resumed: @YES (dropped), @NO (allowed), nil (not resumed)
+static NSNumber* resumedAs(NEFilterFlow* flow)
+{
+    return resumed[[NSValue valueWithNonretainedObject:flow]];
+}
+
 //alert, then answer it (as the app would)
 static void alertAndAnswerFlow(TestFlow* flow, int action, int scope, NSInteger learnSeconds, void (^whileShown)(void))
 {
@@ -309,6 +317,15 @@ static void alertAndAnswerFlow(TestFlow* flow, int action, int scope, NSInteger 
     if(nil != alertReply) alertReply(response);
     
     alerts.xpcUserClient = client;
+}
+
+//alert for a new (TCP) connection, then answer it w/ the alert's default rule options: process scope, always
+// returns the alerted flow, w/ the response applied
+static TestFlow* alertAndAnswer(int action, NSInteger learnSeconds, void (^whileShown)(void))
+{
+    TestFlow* flow = flowTo(@"93.184.216.34", @"example.com", @"443", IPPROTO_TCP);
+    alertAndAnswerFlow(flow, action, ACTION_SCOPE_PROCESS, learnSeconds, whileShown);
+    return flow;
 }
 
 //sessions, as the app gets them (via XPC)
@@ -767,6 +784,90 @@ int main(int argc, const char* argv[])
         preferences.preferences[PREF_LEARNING_MODE] = @YES;
         [[[XPCDaemon alloc] init] stopLearning:selfKey()];
         check(0 == xpcSessions().count, @"stopped (via XPC): no sessions listed");
+
+        //answering an alert (the extension's reply handling)
+        printf("\n  answering an alert:\n");
+        
+        //'Start learning': session, no (user) rule, the alerted flow is learned
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        TestFlow* alerted = alertAndAnswer(RULE_STATE_ALLOW, 15*60, nil);
+        check([provider.learningSessions isLearning:selfKey()], @"'Start learning': session started");
+        check(nil == processRule(), @"'Start learning': no (process-wide) user rule");
+        check((nil != ruleFor(@"example.com", @"443")) && (1 == sessionRules()), @"'Start learning': alerted connection learned");
+        check([@NO isEqual:resumedAs(alerted)], @"'Start learning': alerted connection allowed");
+        
+        //'Start learning', but passive mode turned on meanwhile: just this connection is allowed ('once')
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        alerted = alertAndAnswer(RULE_STATE_ALLOW, 15*60, ^{ xpcUpdate(@{PREF_PASSIVE_MODE:@YES}); });
+        check(-1 == sessionRules(), @"'Start learning', passive mode on meanwhile: no session");
+        check(0 == ruleCount(), @"'Start learning', passive mode on meanwhile: no rule (esp. not process-wide)");
+        check([@NO isEqual:resumedAs(alerted)], @"'Start learning', passive mode on meanwhile: just this connection allowed");
+        
+        //'Start learning', but learning mode turned off meanwhile: same
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        alerted = alertAndAnswer(RULE_STATE_ALLOW, 15*60, ^{ xpcUpdate(@{PREF_LEARNING_MODE:@NO}); });
+        check((-1 == sessionRules()) && (0 == ruleCount()), @"'Start learning', learning mode off meanwhile: no session, no rule");
+        check([@NO isEqual:resumedAs(alerted)], @"'Start learning', learning mode off meanwhile: just this connection allowed");
+        
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        alerted = alertAndAnswer(RULE_STATE_ALLOW, 15*60, ^{
+            [[[XPCDaemon alloc] init] addProfile:@"Work" preferences:@{PREF_LEARNING_MODE:@YES} reply:^(BOOL added) { }];
+            addRule(@"example.com", @"443", RULE_STATE_BLOCK);
+        });
+        check((-1 == sessionRules()) && (1 == ruleCount()), @"alert from previous profile cannot start learning or add a rule");
+        check([@YES isEqual:resumedAs(alerted)], @"alert from previous profile obeys the current profile block rule");
+
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        NSUInteger previousAlertCount = deliveredAlertCount;
+        alerted = alertAndAnswer(RULE_STATE_ALLOW, 15*60, ^{
+            [[[XPCDaemon alloc] init] addProfile:@"Work" preferences:@{PREF_LEARNING_MODE:@YES} reply:^(BOOL added) { }];
+        });
+        check((-1 == sessionRules()) && (0 == ruleCount()), @"unmatched stale learning reply creates no session or rule");
+        check((previousAlertCount + 2 == deliveredAlertCount) && (nil != alertReply),
+              @"unmatched stale learning reply delivers a fresh alert");
+        check(nil == resumedAs(alerted), @"original flow remains held while the fresh alert is shown");
+        NSMutableDictionary* freshReply = [deliveredAlert mutableCopy];
+        freshReply[KEY_ACTION] = @RULE_STATE_BLOCK;
+        freshReply[KEY_DURATION] = @(RuleDurationOnce);
+        if(nil != alertReply) alertReply(freshReply);
+        check([@YES isEqual:resumedAs(alerted)], @"blocking from the fresh alert drops the original flow");
+
+        reset(nil);
+        process.deleted = YES;
+        [provider processEvent:tcp];
+        check(nil == ruleFor(@"example.com", @"443"), @"deleted process flow is not learned during a session");
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        alerted = alertAndAnswer(RULE_STATE_ALLOW, 15*60, ^{
+            check([deliveredAlert[KEY_PROCESS_DELETED] boolValue], @"alert identifies a deleted process");
+            NSMutableDictionary* response = [deliveredAlert mutableCopy];
+            [response removeObjectForKey:KEY_PROCESS_DELETED];
+            deliveredAlert = response;
+        });
+        check((-1 == sessionRules()) && (0 == ruleCount()), @"deleted process cannot start learning through an alert reply");
+        check([@NO isEqual:resumedAs(alerted)], @"deleted process learning reply allows only the alerted flow");
+        process.deleted = NO;
+
+        //'Block' (even w/ a learn duration): normal block rule, no session
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        alerted = alertAndAnswer(RULE_STATE_BLOCK, 15*60, nil);
+        check(-1 == sessionRules(), @"'Block': no session");
+        check(RULE_STATE_BLOCK == processRule().action.intValue, @"'Block': (process-wide) block rule");
+        check([@YES isEqual:resumedAs(alerted)], @"'Block': alerted connection blocked");
+        
+        //'Allow' (no learn duration): normal allow rule, no session
+        reset(nil);
+        [provider.learningSessions stop:selfKey()];
+        alerted = alertAndAnswer(RULE_STATE_ALLOW, 0, nil);
+        check(-1 == sessionRules(), @"'Allow': no session");
+        check(RULE_STATE_ALLOW == processRule().action.intValue, @"'Allow': (process-wide) allow rule");
+        check([@NO isEqual:resumedAs(alerted)], @"'Allow': alerted connection allowed");
 
         printf("\n%s (%d failure(s))\n", (0 == failures) ? "✅ all passed" : "❌ failed", failures);
     }

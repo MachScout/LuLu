@@ -60,6 +60,7 @@ This directory contains tests for the passive mode FQDN rule creation improvemen
 - a rule limited to a protocol (e.g. a learned one) still applies after a rule is created for another protocol: by passive mode, an alert's answer, or w/o a client. If there's no such rule, those rules are for any protocol
 - imported rules can be limited to a protocol, but only a valid one
 - a slow preference update (e.g. that downloads a list) doesn't hold up a learning program's connections
+- answering an alert: 'Start learning' starts a session (no user rule) and learns the alerted connection; if learning was turned off (or passive mode on) while the alert was shown, just that connection is allowed (no rule); 'Block' and 'Allow' create their usual rules
 - another program's session doesn't make this one learn, and expired or stopped sessions learn nothing
 - the app (via XPC) sees sessions only when learning is allowed
 
