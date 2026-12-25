@@ -17,6 +17,8 @@
 #import "XPCUserProto.h"
 #import "FilterDataProvider.h"
 
+#import <stdatomic.h>
+
 //verdicts
 typedef NS_ENUM(NSInteger, FlowVerdict) {
     kFlowVerdictAllow,
@@ -71,6 +73,9 @@ extern BlockOrAllowList* blockList;
         
         //alloc related flows
         self.relatedFlows = [NSMutableDictionary dictionary];
+
+        //alloc learning sessions
+        self.learningSessions = [[LearningSessions alloc] init];
 
         //save global handle
         // allows the XPC listener to resume held flows when the client goes away
@@ -184,6 +189,10 @@ extern BlockOrAllowList* blockList;
 
     //resume (allow) any still held/paused flows
     [self resumeFlowsForKey:nil verdict:[NEFilterNewFlowVerdict allowVerdict]];
+
+    //save any (not yet saved) learned rules
+    // as we're about to exit
+    [self saveLearnedRules];
 
     //required
     completionHandler();
@@ -669,6 +678,66 @@ bail:
     os_log_debug(logHandle, "no (saved) rule found for %d/%{public}@", process.pid, process.binary.name);
 
     //CHECK:
+    // process in (per-app) learning mode?
+    // allow, and create a rule for this endpoint
+    if(!process.deleted && [self.learningSessions isLearning:process.key])
+    {
+        //rule added in the meantime?
+        BOOL hasRule = NO;
+
+        @synchronized(self)
+        {
+            if( (NO == process.deleted) &&
+                (YES == [self isLearningAllowed]) &&
+                (YES == [self.learningSessions isLearning:process.key]) )
+            {
+                //endpoint
+                NSString* endpoint = [NSString stringWithFormat:@"%@:%@/%d", [self getBestHostnameFromFlow:(NEFilterSocketFlow*)flow], ((NWHostEndpoint*)((NEFilterSocketFlow*)flow).remoteEndpoint).port, ((NEFilterSocketFlow*)flow).socketProtocol];
+
+                //dbg msg
+                os_log_debug(logHandle, "%d/%{public}@ is in learning mode, so allowing (and creating rule)", process.pid, process.binary.name);
+
+                //allow
+                verdict = kFlowVerdictAllow;
+
+                //sync
+                // so no rule can be added between (re)checking for one, and creating it
+                @synchronized(rules)
+                {
+                    //rule added in the meantime, e.g. user just blocked this endpoint?
+                    // don't learn, as the learned rule (being last) would override it
+                    hasRule = (nil != [rules find:process flow:(NEFilterSocketFlow*)flow]);
+
+                    //create rule
+                    // unless session already did: then it's gone, as user deleted, disabled, or is editing it
+                    // note: not saved here, as that (re)writes all rules to disk while holding the provider lock
+                    //       it's saved (coalesced) via 'learnedRulesChanged' instead
+                    if( (YES != hasRule) &&
+                        (YES != [self.learningSessions hasLearned:process.key endpoint:endpoint]) &&
+                        (YES == [self addEndpointRule:process flow:(NEFilterSocketFlow*)flow action:@RULE_STATE_ALLOW learned:YES save:NO]) )
+                    {
+                        //needs saving
+                        self.learnedRulesUnsaved = YES;
+
+                        //count it
+                        [self.learningSessions ruleAdded:process.key endpoint:endpoint];
+
+                        //save, and tell user rules changed
+                        // coalesced, as a learning program may make many new connections at once
+                        [self learnedRulesChanged];
+                    }
+                }
+
+                //all set
+                if(YES != hasRule) goto bail;
+            }
+        }
+
+        //(re)evaluate flow, against the new rule
+        if(YES == hasRule) return [self processEvent:flow];
+    }
+
+    //CHECK:
     // client in passive mode?
     // take action based on user's settting ...allow/block
     if(YES == [preferences.preferences[PREF_PASSIVE_MODE] boolValue])
@@ -714,7 +783,7 @@ bail:
             os_log_debug(logHandle, "passive mode: create rules is set, so creating rule for new connection");
             
             //create rule w/ user's (passive mode) action
-            if(YES != [self addEndpointRule:process flow:(NEFilterSocketFlow*)flow action:(PREF_PASSIVE_MODE_ALLOW == [preferences.preferences[PREF_PASSIVE_MODE_ACTION] integerValue]) ? @RULE_STATE_ALLOW : @RULE_STATE_BLOCK])
+            if(YES != [self addEndpointRule:process flow:(NEFilterSocketFlow*)flow action:(PREF_PASSIVE_MODE_ALLOW == [preferences.preferences[PREF_PASSIVE_MODE_ACTION] integerValue]) ? @RULE_STATE_ALLOW : @RULE_STATE_BLOCK learned:NO save:YES])
             {
                 //bail
                 goto bail;
@@ -1352,6 +1421,10 @@ bail:
         [alerts.xpcUserClient rulesChanged];
     }
 
+    //also (re)try to save learned rules
+    // in case that failed earlier
+    [self saveLearnedRules];
+
     return;
 }
 
@@ -1520,6 +1593,68 @@ bail:
     return process;
 }
 
+//is (per-app) learning mode allowed?
+// enabled in preferences, and not superseded by (global) passive mode
+-(BOOL)isLearningAllowed
+{
+    return ( (YES == [preferences.preferences[PREF_LEARNING_MODE] boolValue]) &&
+             (YES != [preferences.preferences[PREF_PASSIVE_MODE] boolValue]) );
+}
+
+//(per-app) learning mode: save learned rules, and tell user rules changed
+// both coalesced, as each learned endpoint adds a rule, while saving (re)writes all rules
+//  ...and the client reloads all its rules on each change, so is told less often
+-(void)learnedRulesChanged
+{
+    //save/notification pending?
+    static atomic_bool savePending = false;
+    static atomic_bool notifyPending = false;
+    
+    //save (in a sec)
+    // unless already pending, as it'll cover this change too
+    if(true != atomic_exchange(&savePending, true))
+    {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            
+            atomic_store(&savePending, false);
+            [self saveLearnedRules];
+        });
+    }
+    
+    //notify (in a few secs)
+    // also unless already pending
+    if(true != atomic_exchange(&notifyPending, true))
+    {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            
+            atomic_store(&notifyPending, false);
+            [alerts.xpcUserClient rulesChanged];
+        });
+    }
+}
+
+//(per-app) learning mode: save learned rules that haven't been saved yet
+-(void)saveLearnedRules
+{
+    @synchronized(self)
+    {
+        //nothing to save?
+        if(YES != self.learnedRulesUnsaved) return;
+        
+        //save
+        // on failure, they're still unsaved, so will be tried again
+        if(YES != [rules save])
+        {
+            //err msg
+            os_log_error(logHandle, "ERROR: failed to save learned rules");
+            return;
+        }
+        
+        //saved
+        self.learnedRulesUnsaved = NO;
+    }
+}
+
 //is there a rule that'd match a flow, but is limited to another protocol?
 // e.g. a (learned) rule for TCP, while flow is UDP ...so there was no match, and a rule is about to be created
 // if so, that rule must be limited to the flow's protocol too, as otherwise it (being last) would override the other one
@@ -1529,8 +1664,8 @@ bail:
 }
 
 //create (and save) a passive rule for a flow's specific endpoint (host, port, protocol)
-// used by passive mode (w/ 'create rules' set)
--(BOOL)addEndpointRule:(Process*)process flow:(NEFilterSocketFlow*)flow action:(NSNumber*)action
+// used by passive mode (w/ 'create rules' set) and (per-app) learning mode
+-(BOOL)addEndpointRule:(Process*)process flow:(NEFilterSocketFlow*)flow action:(NSNumber*)action learned:(BOOL)learned save:(BOOL)save
 {
     //extract remote endpoint information
     NWHostEndpoint* remoteEndpoint = (NWHostEndpoint*)flow.remoteEndpoint;
@@ -1553,7 +1688,7 @@ bail:
         info[KEY_PROTOCOL] = [NSNumber numberWithInt:flow.socketProtocol];
         
         //limit rule to it?
-        info[KEY_MATCH_PROTOCOL] = @(YES == [self hasOtherProtocolRule:process flow:flow]);
+        info[KEY_MATCH_PROTOCOL] = @( (YES == learned) || (YES == [self hasOtherProtocolRule:process flow:flow]) );
     }
 
     //add process cs info?
@@ -1563,7 +1698,7 @@ bail:
     os_log_debug(logHandle, "creating (passive) rule with action %{public}@ for %{public}@ -> %{public}@:%{public}@", action, process.path, info[KEY_ENDPOINT_ADDR], info[KEY_ENDPOINT_PORT]);
     
     //create and add rule
-    if(YES != [rules add:[[Rule alloc] init:info] save:YES])
+    if(YES != [rules add:[[Rule alloc] init:info] save:save])
     {
         //err msg
         os_log_error(logHandle, "ERROR: failed to add (passive) rule for %{public}@", info[KEY_PATH]);

@@ -12,6 +12,7 @@
 @import NetworkExtension;
 
 #import "GrayList.h"
+#import "LearningSessions.h"
 
 @class Process;
 
@@ -28,6 +29,13 @@
 //related flows
 @property(nonatomic, retain)NSMutableDictionary* relatedFlows;
 
+//per-app (temporary) learning sessions
+@property(nonatomic, retain)LearningSessions* learningSessions;
+
+//learned rules added (in memory), but not saved yet
+// note: only accessed under the provider lock
+@property(nonatomic)BOOL learnedRulesUnsaved;
+
 //timer to reap flows whose process has terminated
 @property(nonatomic, strong)dispatch_source_t reapTimer;
 
@@ -37,8 +45,14 @@
 // prioritizes domain names over IP addresses
 -(NSString*)getBestHostnameFromFlow:(NEFilterSocketFlow*)flow;
 
-//create (and save) a passive rule for a flow's specific endpoint
--(BOOL)addEndpointRule:(Process*)process flow:(NEFilterSocketFlow*)flow action:(NSNumber*)action;
+//is (per-app) learning mode allowed?
+-(BOOL)isLearningAllowed;
+
+//create (and optionally save) a passive rule for a flow's specific endpoint
+-(BOOL)addEndpointRule:(Process*)process flow:(NEFilterSocketFlow*)flow action:(NSNumber*)action learned:(BOOL)learned save:(BOOL)save;
+
+//(per-app) learning mode: save learned rules that haven't been saved yet
+-(void)saveLearnedRules;
 
 //resume flows + drop their key(s)
 // pass a (process) key to resume just that one; pass nil to resume all keys

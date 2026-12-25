@@ -154,6 +154,9 @@ typedef NS_ENUM(NSInteger, EndpointType) {
 #define PREF_PASSIVE_MODE_RULES @"passiveModeRules"
 #define PREF_PASSIVE_MODE_ACTION @"passiveModeAction"
 
+//per-app learning mode (allowed?)
+#define PREF_LEARNING_MODE @"learningMode"
+
 //index of allow/block in passive mode action
 #define PREF_PASSIVE_MODE_ALLOW 0
 #define PREF_PASSIVE_MODE_BLOCK 1
